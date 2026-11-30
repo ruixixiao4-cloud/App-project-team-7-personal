@@ -162,6 +162,8 @@ const DEFAULT_FAVORITES = ALL_ROOMS.filter((room) => room.isFav).map((room) => r
 const DEFAULT_SEARCHES = ["학생복지관", "학술정보관", "소프트웨어융합대학"];
 const MAX_SEARCH_LENGTH = 200;
 const ACTIVITY_READ_ERROR = "저장된 예약 기록을 읽을 수 없습니다. 원본 기록은 보존되며 예약 변경은 일시 중지됩니다.";
+const STORAGE_LOCK_ERROR = "동시 사용을 보호할 수 없습니다. HTTPS 또는 localhost의 지원 브라우저에서 다시 시도해 주세요.";
+const supportsStorageLocks = () => typeof navigator.locks?.request === "function";
 
 const readStoredArray = (key, fallback = []) => {
     try {
@@ -284,17 +286,14 @@ const getAvailableSlots = (room, date, reservations, now = new Date()) => {
     if (!parseLocalDate(date) || date < today) return [];
     const isToday = date === today;
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const occupied = reservations
+        .filter((reservation) => reservation.status === "confirmed" && reservation.roomId === room.id && reservation.date === date)
+        .map((reservation) => [toMinutes(reservation.startTime), toMinutes(reservation.endTime)]);
     const slots = [];
     for (let start = hours.start; start + BOOKING_DURATION_MINUTES <= hours.end; start += 30) {
         if (isToday && start <= currentMinutes) continue;
         const end = start + BOOKING_DURATION_MINUTES;
-        const hasConflict = reservations.some((reservation) =>
-            reservation.status === "confirmed" &&
-            reservation.roomId === room.id &&
-            reservation.date === date &&
-            toMinutes(reservation.startTime) < end &&
-            toMinutes(reservation.endTime) > start
-        );
+        const hasConflict = occupied.some(([existingStart, existingEnd]) => existingStart < end && existingEnd > start);
         if (!hasConflict) slots.push({ startTime: formatTime(start), endTime: formatTime(end) });
     }
     return slots;
@@ -303,7 +302,7 @@ const getAvailableSlots = (room, date, reservations, now = new Date()) => {
 // ==========================================
 // 2. 공통 공간 카드 컴포넌트 (검색/즐겨찾기/내역)
 // ==========================================
-const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click, isFavorite = room.isFav || false, onToggleFavorite }) => {
+const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click, isFavorite = room.isFav || false, onToggleFavorite, focusKey }) => {
     return (
         <div className={`search-card ${type}`}>
             {onToggleFavorite && <button type="button" className="plain-button star-img-btn"
@@ -325,9 +324,9 @@ const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '
             
             {btn1 && (
                 <div className="sc-btns">
-                    <button className="btn-slate" onClick={(e) => { e.stopPropagation(); if (onBtn1Click) onBtn1Click(); }}>{btn1}</button>
+                    <button className="btn-slate" data-focus-key={focusKey || `room-${type}-${room.id}`} onClick={onBtn1Click}>{btn1}</button>
                     {btn2 && (
-                        <button className="btn-mint" onClick={(e) => { e.stopPropagation(); if (onBtn2Click) onBtn2Click(); }}>{btn2}</button>
+                        <button className="btn-mint" onClick={onBtn2Click}>{btn2}</button>
                     )}
                 </div>
             )}
@@ -340,7 +339,7 @@ const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '
 // ==========================================
 const HomeListCard = ({ room, onClick }) => {
     return (
-        <button type="button" className="plain-button home-room-card" onClick={onClick}>
+        <button type="button" className="plain-button home-room-card" data-focus-key={`home-room-${room.id}`} onClick={onClick}>
             <img src={room.image} className="home-room-img" alt="" loading="lazy" />
             <span className="home-room-content">
                 <span className="home-room-title">{room.title}</span>
@@ -357,7 +356,7 @@ const HomeListCard = ({ room, onClick }) => {
 // ==========================================
 // 4. 상세 보기 컴포넌트
 // ==========================================
-const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab, reservation, isFavorite, onToggleFavorite, onShare, onLocation }) => {
+const DetailView = ({ room, titleRef, onBack, onReserve, isFromHistory = false, activeTab, reservation, isFavorite, onToggleFavorite, onShare, onLocation }) => {
     const equipment = room.equipmentAvailability || {};
     const knownEquipment = TAGS_EQUIP.filter((tag) => typeof equipment[tag] === "boolean");
     return (
@@ -366,7 +365,7 @@ const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab,
                 <button type="button" className="plain-button back-icon-img" onClick={onBack} aria-label="뒤로 가기">
                     <img src={ICONS.header.back} alt="" />
                 </button>
-                공간 상세
+                <h1 ref={titleRef} className="detail-heading" tabIndex={-1}>공간 상세</h1>
             </div>
 
             <div className="content detail-content-wrapper">
@@ -465,46 +464,29 @@ const ResultButton = ({ onConfirm, children }) => {
         onClick={(event) => { if (event.detail < 2) onConfirm(); }}>{children}</button>;
 };
 
-const ReservationSuccess = ({ room, reservation, onConfirm }) => {
+const ReservationResult = ({ room, reservation, canceled, titleRef, onConfirm }) => {
     return (
         <div className="app-container">
             <div className="success-screen">
-                <div className="success-icon-wrapper">
-                    <img src={ICONS.actions.check} className="success-icon" alt="" />
+                <div className={`success-icon-wrapper${canceled ? " red-bg" : ""}`}>
+                    <img src={canceled ? ICONS.actions.cancel : ICONS.actions.check} className="success-icon" alt="" />
                 </div>
-                <div className="success-title">예약이 확정되었습니다!</div>
-                <div className="success-room-card">
-                    <img src={room.image} className="success-room-img" alt={room.title} />
-                    <div className="success-room-info">
-                        <div className="success-room-title">{room.title}</div>
-                        <div className="success-room-time">{formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime} · {reservation.people}명</div>
-                    </div>
-                </div>
-                <div className="success-message">
-                    예약 내역은 [예약 내역] 탭에서<br />확인 가능합니다.
-                </div>
-                <ResultButton onConfirm={onConfirm}>홈으로 돌아가기</ResultButton>
-            </div>
-        </div>
-    );
-};
-
-const ReservationCanceled = ({ room, reservation, onConfirm }) => {
-    return (
-        <div className="app-container">
-            <div className="success-screen">
-                <div className="success-icon-wrapper red-bg">
-                    <img src={ICONS.actions.cancel} className="success-icon" alt="" />
-                </div>
-                <div className="success-title">예약이 취소되었습니다.</div>
+                <h1 ref={titleRef} className="success-title" tabIndex={-1}>
+                    {canceled ? "예약이 취소되었습니다." : "예약이 확정되었습니다!"}
+                </h1>
                 <div className="success-room-card">
                     {room.image && <img src={room.image} className="success-room-img" alt={room.title} />}
                     <div className="success-room-info">
                         <div className="success-room-title">{room.title}</div>
-                        <div className="success-room-time">{formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime} · 취소 완료</div>
+                        <div className="success-room-time">
+                            {formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime} · {canceled ? "취소 완료" : `${reservation.people}명`}
+                        </div>
                     </div>
                 </div>
-                <ResultButton onConfirm={onConfirm}>예약 내역 확인하기</ResultButton>
+                {!canceled && <div className="success-message">
+                    예약 내역은 [예약 내역] 탭에서<br />확인 가능합니다.
+                </div>}
+                <ResultButton onConfirm={onConfirm}>{canceled ? "예약 내역 확인하기" : "홈으로 돌아가기"}</ResultButton>
             </div>
         </div>
     );
@@ -520,11 +502,12 @@ const CommonHeader = ({ searchQuery, onSearchChange, onSearchFocus, onSearch, fi
                 어디서 하냥
             </div>
             <div className="header-icons">
-                <button className="header-icon-button" onClick={onNotifications} aria-label={`알림${unreadNotificationCount ? `, 읽지 않은 알림 ${unreadNotificationCount}개` : ""}`}>
+                <button className="header-icon-button" data-focus-key="notifications" onClick={onNotifications}
+                    aria-label={`알림${unreadNotificationCount ? `, 읽지 않은 알림 ${unreadNotificationCount}개` : ""}`}>
                     <img src={ICONS.header.bell} className="icon-img" alt="" />
                     {unreadNotificationCount > 0 && <span className="notification-count-badge">{unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}</span>}
                 </button>
-                <button className="header-icon-button" onClick={onProfile} aria-label="개인 정보">
+                <button className="header-icon-button" data-focus-key="profile" onClick={onProfile} aria-label="개인 정보">
                     <img src={ICONS.header.user} className="icon-img" alt="" />
                 </button>
             </div>
@@ -594,29 +577,31 @@ const formatNotificationTime = (value) => {
     });
 };
 
-const NotificationCenter = ({ notifications, unreadCount, error, onBack, onMarkRead, onMarkAllRead }) => (
+const NotificationCenter = ({ notifications, unreadCount, error, canMarkRead, titleRef, onBack, onMarkRead, onMarkAllRead }) => (
     <>
         <div className="page-header">
             <button className="page-back-button" onClick={onBack} aria-label="뒤로 가기">‹</button>
-            <h1>알림</h1>
-            <button className="page-header-action" onClick={onMarkAllRead} disabled={!unreadCount}>모두 읽음</button>
+            <h1 ref={titleRef} tabIndex={-1}>알림</h1>
+            <button className="page-header-action" onClick={onMarkAllRead} disabled={!canMarkRead || !unreadCount}>모두 읽음</button>
         </div>
         <div className="content page-content">
             {error && <p className="reservation-error" role="alert">{error}</p>}
             {notifications.length ? (
                 <div className="notification-list">
-                    {notifications.map((notification) => (
+                    {notifications.map((notification, index) => (
                         <article key={notification.id} className={`notification-card ${notification.isRead ? "is-read" : "is-unread"}`}>
                             <button
                                 className="notification-card-main"
                                 onClick={() => onMarkRead(notification.id)}
+                                disabled={!canMarkRead}
                                 aria-label={`${notification.isRead ? "읽은" : "읽지 않은"} 알림: ${notification.title}`}
+                                aria-describedby={`notification-message-${index} notification-time-${index}`}
                             >
                                 <span className="notification-status-dot" aria-hidden="true" />
                                 <span className="notification-card-copy">
                                     <strong>{notification.title}</strong>
-                                    <span>{notification.message}</span>
-                                    <time dateTime={notification.createdAt}>{formatNotificationTime(notification.createdAt)}</time>
+                                    <span id={`notification-message-${index}`}>{notification.message}</span>
+                                    <time id={`notification-time-${index}`} dateTime={notification.createdAt}>{formatNotificationTime(notification.createdAt)}</time>
                                 </span>
                             </button>
                             <span className="notification-read-label">{notification.isRead ? "읽음" : "읽지 않음"}</span>
@@ -630,11 +615,11 @@ const NotificationCenter = ({ notifications, unreadCount, error, onBack, onMarkR
     </>
 );
 
-const ProfileCenter = ({ reservationsCount, favoritesCount, onBack, onOpenHistory, onOpenFavorites }) => (
+const ProfileCenter = ({ reservationsCount, favoritesCount, titleRef, onBack, onOpenHistory, onOpenFavorites }) => (
     <>
         <div className="page-header">
             <button className="page-back-button" onClick={onBack} aria-label="뒤로 가기">‹</button>
-            <h1>마이페이지</h1>
+            <h1 ref={titleRef} tabIndex={-1}>마이페이지</h1>
             <span className="page-header-spacer" />
         </div>
         <div className="content page-content profile-content">
@@ -674,7 +659,7 @@ const NavBar = ({ activeTab, onNavigate }) => (
             ["history", "예약 내역", ICONS.nav.history]
         ].map(([tab, label, icon]) => (
             <button type="button" key={tab} className={`plain-button nav-item${activeTab === tab ? " active" : ""}`}
-                aria-current={activeTab === tab ? "page" : undefined} onClick={() => onNavigate(tab)}>
+                data-focus-key={`nav-${tab}`} aria-current={activeTab === tab ? "page" : undefined} onClick={() => onNavigate(tab)}>
                 <img src={icon} className="nav-icon-img" alt="" /><span>{label}</span>
             </button>
         ))}
@@ -686,11 +671,14 @@ const App = () => {
     const [screen, setScreen] = React.useState('SPLASH');
     const [activeTab, setActiveTab] = React.useState('home');
     const [viewMode, setViewMode] = React.useState('list');
+    const viewTitleRef = React.useRef(null);
+    const returnFocusKey = React.useRef(null);
     const [selectedRoom, setSelectedRoom] = React.useState(null);
     const [selectedReservation, setSelectedReservation] = React.useState(null);
     const [completedReservation, setCompletedReservation] = React.useState(null);
     const [showConfirmModal, setShowConfirmModal] = React.useState(false);
     const confirmationRef = React.useRef(null);
+    const confirmationTriggerRef = React.useRef(null);
     const [isCancelMode, setIsCancelMode] = React.useState(false);
     const [filterDraft, setFilterDraft] = React.useState(null);
     const filterButtonRef = React.useRef(null);
@@ -726,7 +714,7 @@ const App = () => {
 
     React.useEffect(() => {
         if (!showConfirmModal) return;
-        const trigger = document.activeElement;
+        const trigger = confirmationTriggerRef.current;
         const dialog = confirmationRef.current;
         if (!dialog) return;
         const overlay = dialog.parentElement;
@@ -738,6 +726,18 @@ const App = () => {
             if (trigger?.isConnected) trigger.focus();
         };
     }, [showConfirmModal]);
+
+    React.useEffect(() => {
+        if (viewMode !== 'list') {
+            viewTitleRef.current?.focus();
+            return;
+        }
+        const key = returnFocusKey.current;
+        if (!key) return;
+        returnFocusKey.current = null;
+        const trigger = Array.from(document.querySelectorAll('[data-focus-key]')).find((element) => element.dataset.focusKey === key);
+        (trigger ?? document.querySelector('.nav-item[aria-current="page"]'))?.focus();
+    }, [viewMode]);
 
     React.useEffect(() => {
         let timer;
@@ -783,7 +783,7 @@ const App = () => {
             set(next);
         };
         try {
-            if (navigator.locks) await navigator.locks.request(key, save);
+            if (supportsStorageLocks()) await navigator.locks.request(key, save);
             else save();
         } catch {
             setPreferenceError("변경 사항을 저장할 수 없습니다. 브라우저 저장 공간을 확인해 주세요.");
@@ -791,34 +791,40 @@ const App = () => {
     };
 
     const updateActivity = async (update) => {
-        if (!navigator.locks) {
-            throw new Error("동시 사용을 보호할 수 없습니다. HTTPS 또는 localhost의 지원 브라우저에서 다시 시도해 주세요.");
-        }
-        return navigator.locks.request(STORAGE_KEYS.activity, () => {
-            let current;
-            try {
-                current = readActivity();
-            } catch {
-                throw new Error(ACTIVITY_READ_ERROR);
-            }
-            const next = update(current);
-            if (next !== current) {
+        if (!supportsStorageLocks()) throw new Error(STORAGE_LOCK_ERROR);
+        let acquired = false;
+        try {
+            await navigator.locks.request(STORAGE_KEYS.activity, () => {
+                acquired = true;
+                let current;
                 try {
-                    window.localStorage.setItem(STORAGE_KEYS.activity, JSON.stringify({
-                        reservations: [...next.reservations, ...current.invalidReservations],
-                        notifications: next.notifications
-                    }));
+                    current = readActivity();
                 } catch {
-                    throw new Error("예약 정보를 저장할 수 없습니다. 브라우저 저장 공간을 확인해 주세요.");
+                    throw new Error(ACTIVITY_READ_ERROR);
                 }
-            }
-            setActivity({ ...current, ...next });
-        });
+                const next = update(current);
+                if (next !== current) {
+                    try {
+                        window.localStorage.setItem(STORAGE_KEYS.activity, JSON.stringify({
+                            reservations: [...next.reservations, ...current.invalidReservations],
+                            notifications: next.notifications
+                        }));
+                    } catch {
+                        throw new Error("예약 정보를 저장할 수 없습니다. 브라우저 저장 공간을 확인해 주세요.");
+                    }
+                }
+                setActivity({ ...current, ...next });
+            });
+        } catch (error) {
+            if (!acquired) throw new Error(STORAGE_LOCK_ERROR);
+            throw error;
+        }
     };
 
     // 헬퍼 함수들
     const switchTab = (tabName) => {
         if (reservationPending.current) return;
+        if (viewMode !== 'list') returnFocusKey.current = `nav-${tabName}`;
         setActiveTab(tabName);
         setViewMode('list');
         setFilterDraft(null);
@@ -879,10 +885,14 @@ const App = () => {
     const markNotificationsRead = async (matches) => {
         setNotificationError('');
         try {
-            await updateActivity((current) => ({
-                ...current,
-                notifications: current.notifications.map((item) => matches(item) ? { ...item, isRead: true } : item)
-            }));
+            await updateActivity((current) => {
+                const shouldMark = (item) => !item.isRead && matches(item);
+                if (!current.notifications.some(shouldMark)) return current;
+                return {
+                    ...current,
+                    notifications: current.notifications.map((item) => shouldMark(item) ? { ...item, isRead: true } : item)
+                };
+            });
         } catch (error) {
             setNotificationError(error.message);
         }
@@ -918,13 +928,19 @@ const App = () => {
             previous.includes(room.id) ? previous.filter((id) => id !== room.id) : [...previous, room.id]);
     };
 
-    const goDetail = (room, reservation = null) => {
+    const openSubview = (mode, trigger) => {
+        returnFocusKey.current = trigger.dataset.focusKey;
+        setViewMode(mode);
+    };
+
+    const goDetail = (room, trigger, reservation = null) => {
         setSelectedRoom(room);
         setSelectedReservation(reservation);
-        setViewMode('detail');
+        openSubview('detail', trigger);
     };
     
-    const clickReserveButton = (room) => {
+    const clickReserveButton = (room, trigger) => {
+        confirmationTriggerRef.current = trigger;
         setSelectedRoom(room);
         setSelectedReservation(null);
         setIsCancelMode(false);
@@ -940,7 +956,8 @@ const App = () => {
         setShowConfirmModal(true);
     };
 
-    const handleCancelReservation = () => {
+    const handleCancelReservation = (event) => {
+        confirmationTriggerRef.current = event.currentTarget;
         setReservationError('');
         setIsCancelMode(true);
         setShowConfirmModal(true);
@@ -1101,20 +1118,14 @@ const App = () => {
 
     const getReservationRoom = (reservation) => {
         const room = ALL_ROOMS.find((item) => item.id === reservation.roomId);
-        if (!room) {
-            return {
+        return {
+            ...(room || {
                 id: reservation.roomId,
                 title: reservation.title || "공간 정보 없음",
-                image: reservation.image,
-                time: `${formatDisplayDate(reservation.date)} ${reservation.startTime} ~ ${reservation.endTime}`
-            };
-        }
-        return {
-            ...room,
-            time: `${reservation.startTime} ~ ${reservation.endTime}`,
-            timeRange: "",
-            reservationDate: reservation.date,
-            reservationPeople: reservation.people
+                image: reservation.image
+            }),
+            time: `${formatDisplayDate(reservation.date)} ${reservation.startTime} ~ ${reservation.endTime}`,
+            timeRange: ""
         };
     };
 
@@ -1141,10 +1152,12 @@ const App = () => {
         : [];
     const bookingTimeAvailable = bookingSlots.some((slot) => slot.startTime === bookingTime);
     const activityBlocked = activity.issue === ACTIVITY_READ_ERROR;
+    const lockUnavailable = !supportsStorageLocks();
     const dataNotice = (activity.issue || preferenceError) && (
         <p className="data-notice" role="status">{activity.issue || preferenceError}</p>
     );
-    const confirmationError = reservationError || (activityBlocked ? activity.issue : "") || (!isCancelMode && bookingTime && !bookingTimeAvailable
+    const confirmationError = reservationError || (activityBlocked ? activity.issue : "") ||
+        (lockUnavailable ? STORAGE_LOCK_ERROR : "") || (!isCancelMode && bookingTime && !bookingTimeAvailable
         ? "선택한 시간은 이용할 수 없습니다. 다른 시간을 선택해 주세요."
         : "");
     const confirmationModal = selectedRoom && (
@@ -1216,7 +1229,7 @@ const App = () => {
                     {confirmationError && <div className="reservation-error" role="alert">{confirmationError}</div>}
                     <div className="modal-btn-row">
                         <button className="btn-modal-cancel" disabled={savingReservation} onClick={closeConfirmation}>취소</button>
-                        <button className="btn-modal-confirm" disabled={savingReservation || activityBlocked || (!isCancelMode && !bookingTimeAvailable)}
+                        <button className="btn-modal-confirm" disabled={savingReservation || activityBlocked || lockUnavailable || (!isCancelMode && !bookingTimeAvailable)}
                             onClick={isCancelMode ? handleRealCancel : handleRealReservation}>확인</button>
                     </div>
                 </div>
@@ -1229,11 +1242,13 @@ const App = () => {
         return <div className="app-container"><div className="splash-screen"><img src={ICONS.header.logowhite} className="splash-logo" /></div></div>
     }
 
-    if (viewMode === 'success' && selectedRoom && completedReservation) {
-        return <ReservationSuccess room={selectedRoom} reservation={completedReservation} onConfirm={() => switchTab('home')} />;
-    }
-    if (viewMode === 'canceled' && selectedRoom && completedReservation) {
-        return <ReservationCanceled room={selectedRoom} reservation={completedReservation} onConfirm={() => { setHistoryTab('canceled'); switchTab('history'); }} />;
+    if ((viewMode === 'success' || viewMode === 'canceled') && selectedRoom && completedReservation) {
+        const canceled = viewMode === 'canceled';
+        return <ReservationResult room={selectedRoom} reservation={completedReservation} canceled={canceled} titleRef={viewTitleRef}
+            onConfirm={() => {
+                if (canceled) setHistoryTab('canceled');
+                switchTab(canceled ? 'history' : 'home');
+            }} />;
     }
 
     if (viewMode === 'notifications') {
@@ -1242,7 +1257,9 @@ const App = () => {
                 <NotificationCenter
                     notifications={notifications}
                     unreadCount={unreadNotificationCount}
-                    error={notificationError || activity.issue}
+                    error={notificationError || activity.issue || (lockUnavailable && unreadNotificationCount ? STORAGE_LOCK_ERROR : "")}
+                    canMarkRead={!lockUnavailable && !activityBlocked}
+                    titleRef={viewTitleRef}
                     onBack={() => setViewMode('list')}
                     onMarkRead={(id) => markNotificationsRead((item) => item.id === id)}
                     onMarkAllRead={() => markNotificationsRead(() => true)}
@@ -1258,6 +1275,7 @@ const App = () => {
                 <ProfileCenter
                     reservationsCount={reservations.length}
                     favoritesCount={favoriteRoomIds.length}
+                    titleRef={viewTitleRef}
                     onBack={() => setViewMode('list')}
                     onOpenHistory={() => { setHistoryTab('confirmed'); switchTab('history'); }}
                     onOpenFavorites={() => switchTab('fav')}
@@ -1275,8 +1293,9 @@ const App = () => {
             <div className="app-container">
                 <DetailView 
                     room={selectedRoom} 
+                    titleRef={viewTitleRef}
                     onBack={() => setViewMode('list')} 
-                    onReserve={canCancel ? handleCancelReservation : () => clickReserveButton(selectedRoom)}
+                    onReserve={canCancel ? handleCancelReservation : (event) => clickReserveButton(selectedRoom, event.currentTarget)}
                     isFromHistory={activeTab === 'history'}
                     activeTab={activeTab}
                     reservation={reservation}
@@ -1349,8 +1368,8 @@ const App = () => {
                                     type="blue"
                                     isFavorite={favoriteRoomIds.includes(room.id)}
                                     onToggleFavorite={toggleFavorite}
-                                    onBtn1Click={() => goDetail(room)}
-                                    onBtn2Click={() => clickReserveButton(room)}
+                                    onBtn1Click={(event) => goDetail(room, event.currentTarget)}
+                                    onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
                                 />
                             ))}
                         </>
@@ -1369,8 +1388,8 @@ const App = () => {
                                     type="green"
                                     isFavorite={favoriteRoomIds.includes(room.id)}
                                     onToggleFavorite={toggleFavorite}
-                                    onBtn1Click={() => goDetail(room)}
-                                    onBtn2Click={() => clickReserveButton(room)}
+                                    onBtn1Click={(event) => goDetail(room, event.currentTarget)}
+                                    onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
                                 />
                             ))}
                         </>
@@ -1396,8 +1415,8 @@ const App = () => {
                         type="blue"
                         isFavorite
                         onToggleFavorite={toggleFavorite}
-                        onBtn1Click={() => goDetail(room)}
-                        onBtn2Click={() => clickReserveButton(room)}
+                        onBtn1Click={(event) => goDetail(room, event.currentTarget)}
+                        onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
                     />
                 )) : <div className="empty-message">즐겨찾기한 공간이 없습니다.</div>}
                 <div className="recent-section-label">최근 사용</div>
@@ -1411,8 +1430,8 @@ const App = () => {
                                 type="green"
                                 isFavorite={favoriteRoomIds.includes(room.id)}
                                 onToggleFavorite={toggleFavorite}
-                                onBtn1Click={() => goDetail(room)}
-                                onBtn2Click={() => clickReserveButton(room)}
+                                onBtn1Click={(event) => goDetail(room, event.currentTarget)}
+                                onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
                             />
                         ) : null;
                     })}
@@ -1443,9 +1462,10 @@ const App = () => {
                                 type="green"
                                 btn1="상세 보기"
                                 btn2={null}
+                                focusKey={`reservation-${reservation.id}`}
                                 isFavorite={favoriteRoomIds.includes(reservation.roomId)}
                                 onToggleFavorite={ROOM_IDS.has(room.id) ? toggleFavorite : undefined}
-                                onBtn1Click={() => goDetail(room, reservation)}
+                                onBtn1Click={(event) => goDetail(room, event.currentTarget, reservation)}
                             />
                         );
                     }) : <div className="empty-message">{historyTab === 'confirmed' ? "예약 내역이 없습니다." : "취소된 예약 내역이 없습니다."}</div>}
@@ -1475,7 +1495,7 @@ const App = () => {
                                 </div>
                                 <div className="mini-card-info">
                                     <div className="mini-card-title">{room.title}</div>
-                                    <button className="btn-mini-reserve" onClick={() => clickReserveButton(room)}>예약하기</button>
+                                    <button className="btn-mini-reserve" onClick={(event) => clickReserveButton(room, event.currentTarget)}>예약하기</button>
                                 </div>
                             </div>
                         );
@@ -1493,6 +1513,8 @@ const App = () => {
                                 key={day.value}
                                 className={`day-item ${day.value === calendarDate ? 'selected' : ''}`}
                                 disabled={day.value < todayDate || !parseLocalDate(day.value)}
+                                aria-label={day.date.toLocaleDateString("ko-KR", { dateStyle: "full" })}
+                                aria-pressed={day.value === calendarDate}
                                 onClick={() => setSelectedDate(day.value)}
                             >
                                 <span className={`day-name ${day.date.getDay() === 0 ? 'red' : ''} ${day.date.getDay() === 6 ? 'blue' : ''}`}>{day.day}</span>
@@ -1504,7 +1526,7 @@ const App = () => {
                 <div className="list-section">
                     {HOME_LIST_ROOMS.map((item) => {
                         const room = ALL_ROOMS.find((candidate) => candidate.title === item.title);
-                        return room ? <HomeListCard key={room.id} room={room} onClick={() => goDetail(room)} /> : null;
+                        return room ? <HomeListCard key={room.id} room={room} onClick={(event) => goDetail(room, event.currentTarget)} /> : null;
                     })}
                 </div>
             </>
@@ -1522,8 +1544,15 @@ const App = () => {
                 showFilter={Boolean(filterDraft)}
                 onToggleFilter={toggleFilter}
                 unreadNotificationCount={unreadNotificationCount}
-                onNotifications={() => { setFilterDraft(null); setNotificationError(''); setViewMode('notifications'); }}
-                onProfile={() => { setFilterDraft(null); setViewMode('profile'); }}
+                onNotifications={(event) => {
+                    setFilterDraft(null);
+                    setNotificationError('');
+                    openSubview('notifications', event.currentTarget);
+                }}
+                onProfile={(event) => {
+                    setFilterDraft(null);
+                    openSubview('profile', event.currentTarget);
+                }}
             />
             
             {filterDraft ? (
