@@ -1,7 +1,7 @@
 /* app.js */
 
 // ==========================================
-// 1. DATA & CONFIGURATION (Added back here to fix rendering)
+// 1. 데이터 및 설정
 // ==========================================
 
 const ICONS = {
@@ -24,7 +24,8 @@ const ICONS = {
         starOn: "images/star_yellow.png",
         starOff: "images/star_gray.png",
         share: "https://cdn-icons-png.flaticon.com/512/1828/1828950.png",
-        check: "https://cdn-icons-png.flaticon.com/512/190/190411.png"
+        check: "images/check.svg",
+        cancel: "images/cancel.svg"
     }
 };
 
@@ -67,38 +68,200 @@ const RECENT_USAGE_DATA = [
     { id: 902, title: "창업교육센터 Knowledge Bunker", capacity: "수용 인원: 최대 6명", time: "이용 가능 시간대: 09:00 ~ 18:00", equip: "장비: 빔프로젝터 O, 멀티콘센트 O", image: "images/example4.png", isFav: false }
 ];
 
-const HISTORY_CONFIRMED = [
-    { id: 501, title: "제1공학관 105호(PBL강의실)", capacity: "수용 인원: 최대 30명", time: "이용 가능 시간대: 13:00 ~ 18:00", equip: "장비: 빔프로젝터 O, 멀티콘센트 X", image: "images/example3.png", isFav: true },
-    { id: 502, title: "창업교육센터 Knowledge Bunker", capacity: "수용 인원: 최대 6명", time: "이용 가능 시간대: 09:00 ~ 18:00", equip: "장비: 빔프로젝터 O, 멀티콘센트 O", image: "images/example4.png", isFav: true }
-];
-
-const WEEK_DAYS = [
-    { day: "Sun", date: 20, isRed: true }, { day: "Mon", date: 21, isSelected: true }, { day: "Tue", date: 22 }, { day: "Wed", date: 23 }, { day: "Thu", date: 24 }, { day: "Fri", date: 25 }, { day: "Sat", date: 26, isBlue: true }
-];
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const BOOKING_DURATION_MINUTES = 60;
+const BOOKING_DURATION_LABEL = `${BOOKING_DURATION_MINUTES / 60}시간`;
 
 const TAGS_PURPOSE = ["전체", "팀 프로젝트", "개인 학습", "동아리 활동", "면접/발표 연습", "기타"];
 const TAGS_EQUIP = ["화이트보드", "빔프로젝터", "모니터", "멀티 콘센트", "기타"];
 
-// ==========================================
-// 2. COMPONENT: COMMON ROOM CARD (Search/Fav/History)
-// ==========================================
-const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click }) => {
-    // Local state for the star (Note: resets on refresh)
-    const [isFavorite, setIsFavorite] = React.useState(room.isFav || false);
+const getKnownEquipmentStatus = (room, tag) => {
+    if (tag === "빔프로젝터") {
+        if (room.projector === "있음") return true;
+        if (room.projector === "없음") return false;
+    }
 
-    const toggleStar = (e) => {
-        e.stopPropagation();
-        setIsFavorite(!isFavorite);
+    const patterns = {
+        "화이트보드": /화이트\s*보드\s*([ox])/i,
+        "빔프로젝터": /빔\s*프로젝터\s*([ox])/i,
+        "모니터": /모니터\s*([ox])/i,
+        "멀티 콘센트": /멀티\s*콘센트\s*([ox])/i,
+        "기타": /기타\s*([ox])/i
     };
+    const match = (room.equip || "").match(patterns[tag]);
+    if (!match) return null;
+    return match[1].toLowerCase() === "o";
+};
 
+const ROOM_DEMO_META = {
+    "제1공학관 1층 해동스터디룸 4호": { maxCapacity: 8, purposes: ["팀 프로젝트", "개인 학습"] },
+    "ERICA학술정보관 1층 커리어홀": { maxCapacity: 5, purposes: ["개인 학습", "면접/발표 연습"] },
+    "학생복지관 3층 Exchange Box": { maxCapacity: 5, purposes: ["팀 프로젝트", "동아리 활동"] },
+    "학술정보관 1층 커리어 룸": { maxCapacity: 5, purposes: ["개인 학습", "면접/발표 연습"] },
+    "학술정보관 4층 그룹스터디룸": { maxCapacity: 8, purposes: ["팀 프로젝트", "개인 학습"] },
+    "제1공학관 105호(PBL강의실)": { maxCapacity: 30, purposes: ["팀 프로젝트", "면접/발표 연습"] },
+    "창업교육센터 Knowledge Bunker": { maxCapacity: 6, purposes: ["팀 프로젝트", "동아리 활동"] }
+};
+
+const getBuildingName = (title) => {
+    const match = title.match(/^.*?(?:관|센터|대학)/);
+    return match ? match[0] : title.split(/[ (]/)[0];
+};
+
+const normalizeSearchText = (value) => (value || "").toLocaleLowerCase().replace(/[\s_.,:;()\-]+/g, "");
+
+const ALL_ROOMS = (() => {
+    const source = [...RECENT_ROOMS, ...HOME_LIST_ROOMS, ...SEARCH_ALT_ROOMS, ...SEARCH_LIST_ROOMS];
+    const roomsByName = new Map();
+    source.forEach((room) => {
+        const key = normalizeSearchText(room.title);
+        const existing = roomsByName.get(key);
+        if (existing) {
+            existing.isFav = existing.isFav || room.isFav || false;
+            return;
+        }
+
+        const demoMeta = ROOM_DEMO_META[room.title] || {};
+        const capacityMatch = (room.capacity || "").match(/(\d+)\s*명/);
+        const timeRange = (room.timeRange || room.time || "").replace(/^이용 가능 시간대:\s*/, "");
+        const maxCapacity = Number(capacityMatch ? capacityMatch[1] : demoMeta.maxCapacity) || 1;
+        roomsByName.set(key, {
+            ...room,
+            building: getBuildingName(room.title),
+            capacity: room.capacity || `수용 인원: 최대 ${maxCapacity}명`,
+            time: undefined,
+            timeRange,
+            maxCapacity,
+            purposes: demoMeta.purposes || [],
+            equipmentAvailability: Object.fromEntries(
+                TAGS_EQUIP.map((tag) => [tag, getKnownEquipmentStatus(room, tag)])
+            )
+        });
+    });
+    return Array.from(roomsByName.values());
+})();
+
+const STORAGE_KEYS = {
+    activity: "where-hanyang-activity",
+    reservations: "where-hanyang-reservations",
+    favorites: "where-hanyang-favorites",
+    notifications: "where-hanyang-notifications"
+};
+
+const DEMO_PROFILE = {
+    displayName: "데모 사용자",
+    userId: "DEMO-ERICA-001",
+    campus: "ERICA 캠퍼스",
+    accountType: "로그인 없는 시연용 프로필"
+};
+
+const readStoredArray = (key, fallback) => {
+    try {
+        const stored = window.localStorage.getItem(key);
+        if (stored === null) return fallback;
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) return parsed;
+        console.error(`저장된 데이터 형식이 올바르지 않습니다: ${key}`);
+    } catch (error) {
+        console.error(`저장된 데이터를 불러오지 못했습니다: ${key}`, error);
+    }
+    return fallback;
+};
+
+const readActivity = () => {
+    const stored = window.localStorage.getItem(STORAGE_KEYS.activity);
+    // 기존 브라우저의 기록은 첫 변경까지 원래 키에서 읽습니다.
+    const activity = stored === null ? {
+        reservations: JSON.parse(window.localStorage.getItem(STORAGE_KEYS.reservations) ?? "[]"),
+        notifications: readStoredArray(STORAGE_KEYS.notifications, [])
+    } : JSON.parse(stored);
+    if (!Array.isArray(activity?.reservations) ||
+        activity.reservations.some((item) => !item || typeof item.id !== "string" ||
+            typeof item.date !== "string" || typeof item.startTime !== "string" || typeof item.endTime !== "string")) {
+        throw new Error("저장된 예약 데이터 형식이 올바르지 않습니다.");
+    }
+    const notifications = Array.isArray(activity.notifications) ? activity.notifications : [];
+    return {
+        reservations: activity.reservations,
+        notifications: notifications.filter((item) => item && typeof item.id === "string" &&
+            typeof item.title === "string" && typeof item.message === "string")
+            .map((item) => ({ ...item, createdAt: typeof item.createdAt === "string" ? item.createdAt : "", isRead: item.isRead === true }))
+    };
+};
+
+const loadActivity = () => {
+    try {
+        return readActivity();
+    } catch (error) {
+        console.error("예약 기록을 불러오지 못했습니다.", error);
+        return { reservations: [], notifications: [] };
+    }
+};
+
+const formatLocalDate = (date) => {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+};
+
+const parseLocalDate = (value) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const [year, month, day] = value.split("-").map(Number);
+    const date = new Date(year, month - 1, day);
+    return formatLocalDate(date) === value ? date : null;
+};
+
+const formatDisplayDate = (value) => value.replace(/-/g, ".");
+
+const toMinutes = (value) => {
+    const match = (value || "").match(/^(\d{1,2}):(\d{2})$/);
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+};
+
+const formatTime = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+
+const getRoomTimeWindow = (room) => {
+    const match = (room.timeRange || "").match(/(\d{1,2}:\d{2})\s*[~\-]\s*(\d{1,2}:\d{2})/);
+    if (!match) return null;
+    return { start: toMinutes(match[1]), end: toMinutes(match[2]) };
+};
+
+const getAvailableSlots = (room, date, reservations) => {
+    const window = getRoomTimeWindow(room);
+    if (!window) return [];
+    const now = new Date();
+    const today = formatLocalDate(now);
+    if (!parseLocalDate(date) || date < today) return [];
+    const isToday = date === today;
+    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const slots = [];
+    for (let start = window.start; start + BOOKING_DURATION_MINUTES <= window.end; start += 30) {
+        if (isToday && start <= currentMinutes) continue;
+        const end = start + BOOKING_DURATION_MINUTES;
+        const hasConflict = reservations.some((reservation) =>
+            reservation.status === "confirmed" &&
+            reservation.roomId === room.id &&
+            reservation.date === date &&
+            toMinutes(reservation.startTime) < end &&
+            toMinutes(reservation.endTime) > start
+        );
+        if (!hasConflict) slots.push({ startTime: formatTime(start), endTime: formatTime(end) });
+    }
+    return slots;
+};
+
+// ==========================================
+// 2. 공통 공간 카드 컴포넌트 (검색/즐겨찾기/내역)
+// ==========================================
+const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click, isFavorite = room.isFav || false, onToggleFavorite }) => {
     return (
         <div className={`search-card ${type}`}>
-            <img 
-                src={isFavorite ? ICONS.actions.starOn : ICONS.actions.starOff} 
-                className="star-img-btn" 
-                onClick={toggleStar}
-                alt="Favorite"
-            />
+            <button type="button" className="plain-button star-img-btn"
+                aria-label={`${room.title} 즐겨찾기`} aria-pressed={isFavorite}
+                onClick={() => onToggleFavorite?.(room)}>
+                <img src={isFavorite ? ICONS.actions.starOn : ICONS.actions.starOff} alt="" />
+            </button>
 
             <div className="sc-top">
                 <img src={room.image} className="sc-img" alt={room.title} />
@@ -106,16 +269,16 @@ const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '
                     <div className="sc-title">{room.title}</div>
                     {room.capacity && <div>👤 {room.capacity}</div>}
                     {room.time && <div>🕒 {room.time}</div>}
-                    {room.timeRange && <div>🕒 {room.timeRange}</div>}
+                    {room.timeRange && <div>🕒 이용 가능 시간대: {room.timeRange}</div>}
                     {room.equip && <div>💻 {room.equip}</div>}
                 </div>
             </div>
             
             {btn1 && (
                 <div className="sc-btns">
-                    <button className="btn-slate" onClick={(e) => { e.stopPropagation(); onBtn1Click(); }}>{btn1}</button>
+                    <button className="btn-slate" onClick={(e) => { e.stopPropagation(); if (onBtn1Click) onBtn1Click(); }}>{btn1}</button>
                     {btn2 && (
-                        <button className="btn-mint" onClick={(e) => { e.stopPropagation(); onBtn2Click(); }}>{btn2}</button>
+                        <button className="btn-mint" onClick={(e) => { e.stopPropagation(); if (onBtn2Click) onBtn2Click(); }}>{btn2}</button>
                     )}
                 </div>
             )}
@@ -124,41 +287,36 @@ const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '
 };
 
 // ==========================================
-// 3. COMPONENT: HOME LIST CARD (The Green Card)
+// 3. 홈 화면 리스트 카드 컴포넌트
 // ==========================================
 const HomeListCard = ({ room, onClick }) => {
     return (
-        <div className="home-room-card" onClick={onClick}>
-            <img src={room.image} className="home-room-img" />
-            <div className="home-room-content">
-                <div className="home-room-title">{room.title}</div>
-                <div className="home-room-time">{room.timeRange}</div>
-                <div className="home-room-detail">최대 예약 가능 시간 : {room.maxTime}</div>
-                <div className="home-room-detail">
-                    연장 가능 여부: <span className={room.extend === '불가' ? 'text-red' : room.extend === '가능' ? 'text-blue' : ''}>({room.extend})</span>
-                </div>
-                <div className="home-room-detail">
-                    노쇼 패널티 여부: <span className={room.penalty === '없음' ? 'text-red' : room.penalty === '있음' ? 'text-blue' : ''}>({room.penalty})</span>
-                </div>
-                <div className="home-room-detail">
+        <button type="button" className="plain-button home-room-card" onClick={onClick}>
+            <img src={room.image} className="home-room-img" alt="" />
+            <span className="home-room-content">
+                <span className="home-room-title">{room.title}</span>
+                <span className="home-room-time">{room.timeRange}</span>
+                <span className="home-room-detail">1회 예약 시간: {BOOKING_DURATION_LABEL}</span>
+                <span className="home-room-detail">
                     빔프로젝터 여부: <span className={room.projector === '없음' ? 'text-red' : room.projector === '있음' ? 'text-blue' : ''}>({room.projector})</span>
-                </div>
-            </div>
-        </div>
+                </span>
+            </span>
+        </button>
     );
 };
 
 // ==========================================
-// 4. COMPONENT: DETAIL VIEW
+// 4. 상세 보기 컴포넌트
 // ==========================================
-// ==========================================
-// 3. COMPONENT: DETAIL VIEW (Updated)
-// ==========================================
-const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab }) => {
+const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab, reservation, isFavorite, onToggleFavorite, onShare, onLocation }) => {
+    const equipment = room.equipmentAvailability || {};
+    const knownEquipment = TAGS_EQUIP.filter((tag) => typeof equipment[tag] === "boolean");
     return (
         <>
             <div className="fav-header-simple">
-                <img src={ICONS.header.back} className="back-icon-img" onClick={onBack} />
+                <button type="button" className="plain-button back-icon-img" onClick={onBack} aria-label="뒤로 가기">
+                    <img src={ICONS.header.back} alt="" />
+                </button>
                 공간 상세
             </div>
 
@@ -167,17 +325,26 @@ const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab 
                     <img src={room.image} className="detail-main-img" />
                     <div className="detail-header-info">
                         <div className="detail-room-name-badge">{room.title}</div>
-                        <button className="btn-location-detail">📍 상세 위치</button>
+                        <button className="btn-location-detail" onClick={onLocation}>📍 상세 위치</button>
                     </div>
                 </div>
 
-                {/* --- LOGIC CHANGE: Hide Reservation Info if in Favorites --- */}
+                {/* 즐겨찾기 탭에서는 예약 정보 숨김 */}
                 {activeTab !== 'fav' && (
                     <>
                         <div className="detail-section-label">예약 정보</div>
                         <div className="detail-info-box">
-                            <div>🕒 25년 10월 20일 12:00 ~14:00</div>
-                            <div className="detail-user-count">👤 사용 인원: 4명</div>
+                            {reservation ? (
+                                <>
+                                    <div>🕒 {formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime}</div>
+                                    <div className="detail-user-count">👤 사용 인원: {reservation.people}명</div>
+                                </>
+                            ) : (
+                                <>
+                                    <div>🕒 이용 가능 시간대: {room.timeRange || "시간 정보 없음"}</div>
+                                    <div className="detail-user-count">👤 수용 인원: 최대 {room.maxCapacity}명</div>
+                                </>
+                            )}
                         </div>
                     </>
                 )}
@@ -188,11 +355,9 @@ const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab 
                         <div className="fac-column">
                             <div className="fac-header">&lt;설비 항목&gt;</div>
                             <div className="fac-tag-wrapper">
-                                <div className="fac-tag">화이트보드</div>
-                                <div className="fac-tag">모니터</div>
-                                <div className="fac-tag">빔프로젝트</div>
-                                <div className="fac-tag">충전 콘센트</div>
-                                <div className="fac-tag">와이파이</div>
+                                {knownEquipment.length ? knownEquipment.map((tag) => (
+                                    <div className="fac-tag" key={tag}>{tag}: {equipment[tag] ? "있음" : "없음"}</div>
+                                )) : <div className="fac-tag">확인된 설비 정보 없음</div>}
                             </div>
                         </div>
                         <div className="env-column">
@@ -207,22 +372,27 @@ const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab 
                 <div className="detail-section-label">예약 규정</div>
                 <div className="detail-info-box">
                     <ul className="rules-list">
-                        <li>1. 예약은 최대 2시간까지 가능하며, 다음 예약이 없을 경우 연장할 수 있습니다.</li>
-                        <li>2. 예약 시작 30분 전까지 취소가 가능하며, 이후에는 자동 취소 처리됩니다.</li>
-                        <li>3. 예약 시간 이후 10분 이상 미입실 시, 노쇼(No-Show)로 간주됩니다.</li>
+                        <li>1. 한 번에 {BOOKING_DURATION_LABEL}씩 예약할 수 있습니다.</li>
+                        <li>2. 날짜를 선택하면 해당 공간에 예약 가능한 시간이 표시됩니다.</li>
+                        <li>3. 예약 내역에서 확정된 예약을 취소할 수 있습니다.</li>
                     </ul>
                 </div>
 
                 <div className="detail-action-area">
-                    <button className={`btn-action-cancel ${isFromHistory ? 'btn-action-cancel-red' : 'btn-action-reserve'}`} onClick={onReserve}>
-                        {isFromHistory ? '취소하기' : '예약하기'}
+                    <button
+                        className={`btn-action-cancel ${isFromHistory ? 'btn-action-cancel-red' : 'btn-action-reserve'}`}
+                        onClick={onReserve}
+                        disabled={isFromHistory && reservation && reservation.status === "canceled"}
+                    >
+                        {isFromHistory ? (reservation && reservation.status === "canceled" ? '취소 완료' : '취소하기') : '예약하기'}
                     </button>
                     <div className="btn-action-row">
-                        <button className="btn-action-sub">
+                        <button className="btn-action-sub" onClick={onShare}>
                             <img src={ICONS.actions.share} className="action-icon" /> 공유하기
                         </button>
-                        <button className="btn-action-sub">
-                            <img src={ICONS.actions.starOff} className="action-icon" /> 즐겨찾기
+                        <button className="btn-action-sub" onClick={() => onToggleFavorite(room)}>
+                            <img src={isFavorite ? ICONS.actions.starOn : ICONS.actions.starOff} className="action-icon" />
+                            {isFavorite ? "즐겨찾기 해제" : "즐겨찾기"}
                         </button>
                     </div>
                 </div>
@@ -232,10 +402,15 @@ const DetailView = ({ room, onBack, onReserve, isFromHistory = false, activeTab 
 };
 
 // ==========================================
+// 5. 예약 성공/취소 화면 컴포넌트
 // ==========================================
-// 5. COMPONENT: SUCCESS & CANCEL SCREENS
-// ==========================================
-const ReservationSuccess = ({ room, onConfirm }) => {
+const ReservationSuccess = ({ room, reservation, onConfirm }) => {
+    const [canReturn, setCanReturn] = React.useState(false);
+    React.useEffect(() => {
+        // 확인 버튼의 연속 클릭이 새 화면의 버튼까지 누르지 않도록 합니다.
+        const timeout = setTimeout(() => setCanReturn(true), 500);
+        return () => clearTimeout(timeout);
+    }, []);
     return (
         <div className="app-container">
             <div className="success-screen">
@@ -247,31 +422,32 @@ const ReservationSuccess = ({ room, onConfirm }) => {
                     <img src={room.image} className="success-room-img" alt={room.title} />
                     <div className="success-room-info">
                         <div className="success-room-title">{room.title}</div>
-                        <div className="success-room-time">2025.10.21 12:00 ~ 14:00</div>
+                        <div className="success-room-time">{formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime} · {reservation.people}명</div>
                     </div>
                 </div>
                 <div className="success-message">
                     예약 내역은 [예약 내역] 탭에서<br />확인 가능합니다.
                 </div>
-                <button className="btn-success-home" onClick={onConfirm}>홈으로 돌아가기</button>
+                <button className="btn-success-home" disabled={!canReturn}
+                    onClick={(event) => { if (event.detail < 2) onConfirm(); }}>홈으로 돌아가기</button>
             </div>
         </div>
     );
 };
 
-const ReservationCanceled = ({ room, onConfirm }) => {
+const ReservationCanceled = ({ room, reservation, onConfirm }) => {
     return (
         <div className="app-container">
             <div className="success-screen">
                 <div className="success-icon-wrapper red-bg">
-                    <img src={ICONS.actions.check} className="success-icon" alt="Canceled" />
+                    <img src={ICONS.actions.cancel} className="success-icon" alt="Canceled" />
                 </div>
                 <div className="success-title">예약이 취소되었습니다.</div>
                 <div className="success-room-card">
                     <img src={room.image} className="success-room-img" alt={room.title} />
                     <div className="success-room-info">
                         <div className="success-room-title">{room.title}</div>
-                        <div className="success-room-time">취소 완료</div>
+                        <div className="success-room-time">{formatDisplayDate(reservation.date)} {reservation.startTime} ~ {reservation.endTime} · 취소 완료</div>
                     </div>
                 </div>
                 <button className="btn-success-home" onClick={onConfirm}>예약 내역 확인하기</button>
@@ -279,9 +455,10 @@ const ReservationCanceled = ({ room, onConfirm }) => {
         </div>
     );
 };
-// 6. COMPONENT: HEADER & FILTER
 // ==========================================
-const CommonHeader = ({ searchQuery, setSearchQuery, setActiveTab, setViewMode, showFilter, setShowFilter, activeTab }) => (
+// 6. 헤더 및 필터 컴포넌트
+// ==========================================
+const CommonHeader = ({ searchQuery, onSearchChange, onSearchFocus, onSearch, filterButtonRef, showFilter, onToggleFilter, onNotifications, onProfile, unreadNotificationCount }) => (
     <div className="header-wrapper">
         <div className="top-row">
             <div className="brand-logo">
@@ -289,295 +466,919 @@ const CommonHeader = ({ searchQuery, setSearchQuery, setActiveTab, setViewMode, 
                 어디서 하냥
             </div>
             <div className="header-icons">
-                <img src={ICONS.header.bell} className="icon-img" />
-                <img src={ICONS.header.user} className="icon-img" />
+                <button className="header-icon-button" onClick={onNotifications} aria-label={`알림${unreadNotificationCount ? `, 읽지 않은 알림 ${unreadNotificationCount}개` : ""}`}>
+                    <img src={ICONS.header.bell} className="icon-img" alt="" />
+                    {unreadNotificationCount > 0 && <span className="notification-count-badge">{unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}</span>}
+                </button>
+                <button className="header-icon-button" onClick={onProfile} aria-label="개인 정보">
+                    <img src={ICONS.header.user} className="icon-img" alt="" />
+                </button>
             </div>
         </div>
         <div className="search-container">
-            <img src={ICONS.header.menu} className="search-icon-left icon-img menu-icon-pointer" onClick={() => setShowFilter(!showFilter)} />
+            <button type="button" ref={filterButtonRef}
+                className="plain-button search-icon-left menu-icon-pointer" onClick={onToggleFilter}
+                aria-label="세부 필터" aria-expanded={showFilter} aria-controls="room-filters">
+                <img src={ICONS.header.menu} className="icon-img" alt="" />
+            </button>
             <input 
                 type="text" 
                 className="search-input-fancy" 
                 placeholder="검색 내용" 
+                aria-label="공간 검색"
                 value={searchQuery}
-                onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    if (e.target.value && activeTab !== 'search') {
-                        setActiveTab('search');
-                    }
+                onChange={(event) => onSearchChange(event.target.value)}
+                onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) onSearch();
                 }}
-                onClick={() => { setActiveTab('search'); setViewMode('list'); }}
+                onClick={onSearchFocus}
             />
-            {/* ADDED onClick HERE */}
-            <img 
-                src={ICONS.header.search} 
-                className="search-icon-right icon-img" 
-                style={{cursor: 'pointer'}}
-                onClick={() => { setActiveTab('search'); setViewMode('list'); }} 
-            />
+            <button type="button" className="plain-button search-icon-right" onClick={onSearch} aria-label="검색">
+                <img src={ICONS.header.search} className="icon-img" alt="" />
+            </button>
         </div>
     </div>
 );
 
-const GlobalFilterOverlay = ({ selectedTags, toggleTag, resetTags, closeFilter }) => (
-    <div className="filter-overlay">
+const GlobalFilterOverlay = ({ selectedPurposeTags, selectedEquipmentTags, togglePurposeTag, toggleEquipmentTag, resetTags, closeFilter, applyFilters }) => (
+    <section id="room-filters" className="filter-overlay" aria-labelledby="room-filters-title"
+        onKeyDown={(event) => { if (event.key === 'Escape') closeFilter(); }}>
         <div className="filter-box">
-            <div className="filter-title-main">세부 필터</div>
+            <div id="room-filters-title" className="filter-title-main">세부 필터</div>
             <div className="filter-category-title">사용 목적</div>
             <div className="filter-tags-grid">
                 {TAGS_PURPOSE.map(tag => (
-                    <div key={tag} className={`filter-chip-btn ${selectedTags.includes(tag)?'active':''}`} onClick={()=>toggleTag(tag)}>{tag}</div>
+                    <button type="button" key={`purpose-${tag}`} autoFocus={tag === "전체"}
+                        className={`filter-chip-btn ${selectedPurposeTags.includes(tag)?'active':''}`}
+                        aria-pressed={selectedPurposeTags.includes(tag)} onClick={()=>togglePurposeTag(tag)}>{tag}</button>
                 ))}
             </div>
             <div className="filter-category-title">설비 여부</div>
             <div className="filter-tags-grid">
                 {TAGS_EQUIP.map(tag => (
-                    <div key={tag} className={`filter-chip-btn ${selectedTags.includes(tag)?'active':''}`} onClick={()=>toggleTag(tag)}>{tag}</div>
+                    <button type="button" key={`equipment-${tag}`}
+                        className={`filter-chip-btn ${selectedEquipmentTags.includes(tag)?'active':''}`}
+                        aria-pressed={selectedEquipmentTags.includes(tag)} onClick={()=>toggleEquipmentTag(tag)}>{tag}</button>
                 ))}
             </div>
+            <p className="filter-data-note">확인된 장비 정보가 있는 공간만 검색 결과에 표시됩니다.</p>
             <div className="filter-actions-row">
                 <button className="btn-filter-reset" onClick={resetTags}>필터 초기화</button>
-                <button className="btn-filter-apply" onClick={closeFilter}>적용하기</button>
+                <button className="btn-filter-apply" onClick={applyFilters}>적용하기</button>
             </div>
         </div>
-    </div>
+    </section>
+);
+
+const formatNotificationTime = (value) => {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleString("ko-KR", {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit"
+    });
+};
+
+const NotificationCenter = ({ notifications, unreadCount, error, onBack, onMarkRead, onMarkAllRead }) => (
+    <>
+        <div className="page-header">
+            <button className="page-back-button" onClick={onBack} aria-label="뒤로 가기">‹</button>
+            <h1>알림</h1>
+            <button className="page-header-action" onClick={onMarkAllRead} disabled={!unreadCount}>모두 읽음</button>
+        </div>
+        <div className="content page-content">
+            {error && <p className="reservation-error" role="alert">{error}</p>}
+            {notifications.length ? (
+                <div className="notification-list">
+                    {notifications.map((notification) => (
+                        <article key={notification.id} className={`notification-card ${notification.isRead ? "is-read" : "is-unread"}`}>
+                            <button
+                                className="notification-card-main"
+                                onClick={() => onMarkRead(notification.id)}
+                                aria-label={`${notification.isRead ? "읽은" : "읽지 않은"} 알림: ${notification.title}`}
+                            >
+                                <span className="notification-status-dot" aria-hidden="true" />
+                                <span className="notification-card-copy">
+                                    <strong>{notification.title}</strong>
+                                    <span>{notification.message}</span>
+                                    <time dateTime={notification.createdAt}>{formatNotificationTime(notification.createdAt)}</time>
+                                </span>
+                            </button>
+                            <span className="notification-read-label">{notification.isRead ? "읽음" : "읽지 않음"}</span>
+                        </article>
+                    ))}
+                </div>
+            ) : (
+                <div className="empty-message notification-empty">새로운 알림이 없습니다.</div>
+            )}
+        </div>
+    </>
+);
+
+const ProfileCenter = ({ reservationsCount, favoritesCount, onBack, onOpenHistory, onOpenFavorites }) => (
+    <>
+        <div className="page-header">
+            <button className="page-back-button" onClick={onBack} aria-label="뒤로 가기">‹</button>
+            <h1>마이페이지</h1>
+            <span className="page-header-spacer" />
+        </div>
+        <div className="content page-content profile-content">
+            <section className="profile-card" aria-labelledby="demo-profile-name">
+                <div className="profile-avatar" aria-hidden="true">D</div>
+                <div className="profile-identity">
+                    <span className="demo-profile-label">DEMO PROFILE</span>
+                    <h2 id="demo-profile-name">{DEMO_PROFILE.displayName}</h2>
+                    <p>{DEMO_PROFILE.accountType}</p>
+                </div>
+                <dl className="profile-details">
+                    <div><dt>사용자 ID</dt><dd>{DEMO_PROFILE.userId}</dd></div>
+                    <div><dt>캠퍼스</dt><dd>{DEMO_PROFILE.campus}</dd></div>
+                </dl>
+            </section>
+            <section className="profile-stats" aria-label="이용 현황">
+                <div className="profile-stat-card"><span>예약 기록</span><strong>{reservationsCount}</strong><small>건</small></div>
+                <div className="profile-stat-card"><span>즐겨찾기</span><strong>{favoritesCount}</strong><small>개</small></div>
+            </section>
+            <section className="profile-menu" aria-label="바로 가기">
+                <button onClick={onOpenHistory}><span>예약 내역 보기</span><span aria-hidden="true">›</span></button>
+                <button onClick={onOpenFavorites}><span>즐겨찾기 목록 보기</span><span aria-hidden="true">›</span></button>
+            </section>
+        </div>
+    </>
 );
 
 // ==========================================
-// 7. MAIN APP
+// 7. 메인 앱 컴포넌트
 // ==========================================
+const NavBar = ({ activeTab, onNavigate }) => (
+    <nav className="nav-bar" aria-label="주 메뉴">
+        {[
+            ["home", "홈", ICONS.nav.home],
+            ["search", "공간 찾기", ICONS.nav.search],
+            ["fav", "즐겨 찾기", ICONS.nav.fav],
+            ["history", "예약 내역", ICONS.nav.history]
+        ].map(([tab, label, icon]) => (
+            <button type="button" key={tab} className={`plain-button nav-item${activeTab === tab ? " active" : ""}`}
+                aria-current={activeTab === tab ? "page" : undefined} onClick={() => onNavigate(tab)}>
+                <img src={icon} className="nav-icon-img" alt="" /><span>{label}</span>
+            </button>
+        ))}
+    </nav>
+);
+
 const App = () => {
-    // State
+    // 상태 관리
     const [screen, setScreen] = React.useState('SPLASH');
     const [activeTab, setActiveTab] = React.useState('home');
     const [viewMode, setViewMode] = React.useState('list');
     const [selectedRoom, setSelectedRoom] = React.useState(null);
+    const [selectedReservation, setSelectedReservation] = React.useState(null);
+    const [completedReservation, setCompletedReservation] = React.useState(null);
     const [showConfirmModal, setShowConfirmModal] = React.useState(false);
+    const confirmationRef = React.useRef(null);
     const [isCancelMode, setIsCancelMode] = React.useState(false);
-    const [showFilter, setShowFilter] = React.useState(false); 
-    const [selectedTags, setSelectedTags] = React.useState(["개인 학습", "멀티 콘센트"]);
+    const [filterDraft, setFilterDraft] = React.useState(null);
+    const filterButtonRef = React.useRef(null);
+    const [selectedPurposeTags, setSelectedPurposeTags] = React.useState(["전체"]);
+    const [selectedEquipmentTags, setSelectedEquipmentTags] = React.useState([]);
     const [historyTab, setHistoryTab] = React.useState('confirmed');
     const [searchQuery, setSearchQuery] = React.useState('');
-    const [recentSearches] = React.useState(["학생복지관", "학술정보관", "소프트웨어융합대학"]);
-    
-    // Favorites State (Simple local implementation)
-    const [favoriteRooms, setFavoriteRooms] = React.useState({});
+    const [showAllRooms, setShowAllRooms] = React.useState(false);
+    const [recentSearches, setRecentSearches] = React.useState(["학생복지관", "학술정보관", "소프트웨어융합대학"]);
+    const [sortByCapacity, setSortByCapacity] = React.useState(false);
+    const [selectedDate, setSelectedDate] = React.useState(() => formatLocalDate(new Date()));
+    const [bookingDate, setBookingDate] = React.useState(() => formatLocalDate(new Date()));
+    const [bookingTime, setBookingTime] = React.useState('');
+    const [bookingPeople, setBookingPeople] = React.useState(1);
+    const [reservationError, setReservationError] = React.useState('');
+    const [activity, setActivity] = React.useState(loadActivity);
+    const { reservations, notifications } = activity;
+    const [notificationError, setNotificationError] = React.useState('');
+    const [savingReservation, setSavingReservation] = React.useState(false);
+    const reservationPending = React.useRef(false);
+    const defaultFavorites = ALL_ROOMS.filter((room) => room.isFav).map((room) => room.id);
+    const [favoriteRoomIds, setFavoriteRoomIds] = React.useState(() => readStoredArray(STORAGE_KEYS.favorites, defaultFavorites));
+    const unreadNotificationCount = notifications.filter((notification) => !notification.isRead).length;
+    const todayDate = formatLocalDate(new Date());
+    const calendarDate = selectedDate >= todayDate && parseLocalDate(selectedDate) ? selectedDate : todayDate;
 
     React.useEffect(() => {
         if(screen === 'SPLASH') setTimeout(() => setScreen('HOME'), 2000);
     }, [screen]);
 
-    // Helpers
+    React.useEffect(() => {
+        if (!showConfirmModal) return;
+        const trigger = document.activeElement;
+        confirmationRef.current?.focus();
+        return () => { if (trigger?.isConnected) trigger.focus(); };
+    }, [showConfirmModal]);
+
+    React.useEffect(() => {
+        const syncActivity = () => setActivity(loadActivity());
+        const handleStorage = (event) => {
+            if (event.storageArea === window.localStorage && (event.key === STORAGE_KEYS.activity || event.key === null)) {
+                syncActivity();
+            }
+        };
+        window.addEventListener('storage', handleStorage);
+        window.addEventListener('pageshow', syncActivity);
+        syncActivity();
+        return () => {
+            window.removeEventListener('storage', handleStorage);
+            window.removeEventListener('pageshow', syncActivity);
+        };
+    }, []);
+
+    React.useEffect(() => {
+        try {
+            window.localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify(favoriteRoomIds));
+        } catch (error) {
+            console.error("즐겨찾기를 저장하지 못했습니다.", error);
+        }
+    }, [favoriteRoomIds]);
+
+    const updateActivity = async (update) => {
+        if (!navigator.locks) {
+            throw new Error("동시 사용을 보호할 수 없습니다. HTTPS 또는 localhost의 지원 브라우저에서 다시 시도해 주세요.");
+        }
+        return navigator.locks.request(STORAGE_KEYS.activity, () => {
+            const current = readActivity();
+            const next = update(current);
+            if (next !== current) window.localStorage.setItem(STORAGE_KEYS.activity, JSON.stringify(next));
+            setActivity(next);
+        });
+    };
+
+    // 헬퍼 함수들
     const switchTab = (tabName) => {
+        if (reservationPending.current) return;
         setActiveTab(tabName);
-        setViewMode('list'); 
+        setViewMode('list');
+        setFilterDraft(null);
         setSelectedRoom(null);
+        setSelectedReservation(null);
         setShowConfirmModal(false);
     };
 
-    const toggleTag = (tag) => {
-        if (selectedTags.includes(tag)) setSelectedTags(selectedTags.filter(t => t !== tag));
-        else setSelectedTags([...selectedTags, tag]);
+    const resetFilters = () => {
+        setSelectedPurposeTags(["전체"]);
+        setSelectedEquipmentTags([]);
     };
 
-    const goDetail = (room) => { setSelectedRoom(room); setViewMode('detail'); };
+    const openAllRooms = () => {
+        switchTab('search');
+        setSearchQuery('');
+        resetFilters();
+        setShowAllRooms(true);
+    };
+
+    const closeFilter = () => {
+        setFilterDraft(null);
+        filterButtonRef.current?.focus();
+    };
+
+    const toggleFilter = () => {
+        if (filterDraft) {
+            closeFilter();
+        } else {
+            setFilterDraft({ purpose: selectedPurposeTags, equipment: selectedEquipmentTags });
+        }
+    };
+
+    const applyFilters = () => {
+        setSelectedPurposeTags(filterDraft.purpose);
+        setSelectedEquipmentTags(filterDraft.equipment);
+        if (activeTab !== 'search' || filterDraft.purpose.some((tag) => tag !== "전체") || filterDraft.equipment.length) {
+            setShowAllRooms(false);
+        }
+        switchTab('search');
+        closeFilter();
+    };
+
+    const togglePurposeTag = (tag) => {
+        setFilterDraft((draft) => ({ ...draft, purpose: draft.purpose.includes(tag) ? [] : [tag] }));
+    };
+
+    const toggleEquipmentTag = (tag) => {
+        setFilterDraft((draft) => ({
+            ...draft,
+            equipment: draft.equipment.includes(tag)
+                ? draft.equipment.filter((item) => item !== tag)
+                : [...draft.equipment, tag]
+        }));
+    };
+
+    const markNotificationsRead = async (matches) => {
+        setNotificationError('');
+        try {
+            await updateActivity((current) => ({
+                ...current,
+                notifications: current.notifications.map((item) => matches(item) ? { ...item, isRead: true } : item)
+            }));
+        } catch (error) {
+            setNotificationError(error.message);
+        }
+    };
+
+    const makeReservationNotification = (type, reservation) => {
+        const isCanceled = type === "canceled";
+        const verb = isCanceled ? "취소" : "완료";
+        return {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            type,
+            title: isCanceled ? "예약이 취소되었습니다" : "예약이 완료되었습니다",
+            message: `${reservation.title} · ${formatDisplayDate(reservation.date)} ${reservation.startTime}~${reservation.endTime} 예약이 ${verb}되었습니다.`,
+            createdAt: new Date().toISOString(),
+            isRead: false
+        };
+    };
+
+    const recordSearch = (term) => {
+        const trimmed = term.trim();
+        if (!trimmed) return;
+        setRecentSearches((previous) => [trimmed, ...previous.filter((item) => item !== trimmed)].slice(0, 8));
+    };
+
+    const toggleFavorite = (room) => {
+        setFavoriteRoomIds((previous) => previous.includes(room.id)
+            ? previous.filter((id) => id !== room.id)
+            : [...previous, room.id]);
+    };
+
+    const goDetail = (room, reservation = null) => {
+        setSelectedRoom(room);
+        setSelectedReservation(reservation);
+        setViewMode('detail');
+    };
     
     const clickReserveButton = (room) => {
         setSelectedRoom(room);
+        setSelectedReservation(null);
         setIsCancelMode(false);
+        setReservationError('');
+        const today = formatLocalDate(new Date());
+        const date = calendarDate < today ? today : calendarDate;
+        const slots = getAvailableSlots(room, date, reservations);
+        setBookingDate(date);
+        setBookingTime(slots.length ? slots[0].startTime : '');
+        setBookingPeople(1);
         setShowConfirmModal(true);
     };
 
     const handleCancelReservation = () => {
+        setReservationError('');
         setIsCancelMode(true);
         setShowConfirmModal(true);
     };
 
-    const handleRealReservation = () => {
+    const closeConfirmation = () => {
+        if (reservationPending.current) return;
         setShowConfirmModal(false);
-        setViewMode('success');
+        setIsCancelMode(false);
+        setReservationError('');
+    };
+
+    const handleConfirmationKeys = (event) => {
+        if (event.key === 'Escape') closeConfirmation();
+        if (event.key !== 'Tab') return;
+        const controls = event.currentTarget.querySelectorAll('button:enabled, input:enabled, select:enabled');
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (!first || event.target === event.currentTarget || event.target === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus();
+        }
+    };
+
+    const submitReservationChange = async (update, type) => {
+        if (reservationPending.current) return;
+        reservationPending.current = true;
+        setSavingReservation(true);
+        setReservationError('');
+        try {
+            let completed;
+            await updateActivity((current) => {
+                const result = update(current.reservations);
+                if (!result.reservation) {
+                    setReservationError(result.error);
+                    return current;
+                }
+                completed = result.reservation;
+                return {
+                    reservations: result.reservations,
+                    notifications: [makeReservationNotification(type, completed), ...current.notifications]
+                };
+            });
+            if (completed) {
+                setCompletedReservation(completed);
+                setSelectedReservation(completed);
+                setShowConfirmModal(false);
+                setIsCancelMode(false);
+                setViewMode(type === "confirmed" ? "success" : "canceled");
+            }
+        } catch (error) {
+            setReservationError(error.message);
+        } finally {
+            reservationPending.current = false;
+            setSavingReservation(false);
+        }
+    };
+
+    const handleRealReservation = () => {
+        if (!selectedRoom) return;
+        const people = Number(bookingPeople);
+        if (!parseLocalDate(bookingDate)) {
+            setReservationError("예약 날짜를 선택해 주세요.");
+            return;
+        }
+        if (bookingDate < formatLocalDate(new Date())) {
+            setReservationError("오늘 또는 이후 날짜를 선택해 주세요.");
+            return;
+        }
+        if (!Number.isInteger(people) || people < 1 || people > selectedRoom.maxCapacity) {
+            setReservationError(`예약 인원은 1명부터 최대 ${selectedRoom.maxCapacity}명까지 가능합니다.`);
+            return;
+        }
+        submitReservationChange((latest) => {
+            const slot = getAvailableSlots(selectedRoom, bookingDate, latest)
+                .find((available) => available.startTime === bookingTime);
+            if (!slot) return { error: "선택한 시간은 이용할 수 없습니다. 다른 시간을 선택해 주세요." };
+            const reservation = {
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                roomId: selectedRoom.id,
+                title: selectedRoom.title,
+                image: selectedRoom.image,
+                date: bookingDate,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                people,
+                status: "confirmed"
+            };
+            return { reservation, reservations: [...latest, reservation] };
+        }, "confirmed");
     };
 
     const handleRealCancel = () => {
-        setShowConfirmModal(false);
-        setIsCancelMode(false);
-        setViewMode('canceled');
+        if (!selectedReservation) return;
+        submitReservationChange((latest) => {
+            const confirmed = latest.find((item) => item.id === selectedReservation.id && item.status === "confirmed");
+            if (!confirmed) return { error: "이미 취소되었거나 존재하지 않는 예약입니다." };
+            const reservation = { ...confirmed, status: "canceled" };
+            return {
+                reservation,
+                reservations: latest.map((item) => item.id === reservation.id ? reservation : item)
+            };
+        }, "canceled");
     };
 
-    // Components inside App
-    const ConfirmationModal = () => {
-        if (!selectedRoom) return null;
-        return (
+    const getFilteredRooms = (searchTerm) => {
+        const query = normalizeSearchText(searchTerm);
+        const purposeFilters = selectedPurposeTags.filter((tag) => tag !== "전체");
+        const equipmentFilters = selectedEquipmentTags;
+        return ALL_ROOMS.filter((room) => {
+            const searchable = normalizeSearchText(`${room.title} ${room.building}`);
+            if (searchTerm && (!query || !searchable.includes(query))) return false;
+            if (purposeFilters.length && !purposeFilters.some((purpose) => room.purposes.includes(purpose))) return false;
+            if (equipmentFilters.length && !equipmentFilters.every((tag) => room.equipmentAvailability[tag] === true)) return false;
+            return true;
+        });
+    };
+
+    const getRecommendedRooms = (matches, allFiltered) => {
+        const matchIds = new Set(matches.map((room) => room.id));
+        const query = normalizeSearchText(searchQuery.trim());
+        const buildingMatches = allFiltered.filter((room) =>
+            query && normalizeSearchText(room.building).includes(query) && !matchIds.has(room.id)
+        );
+        const source = buildingMatches.length ? buildingMatches : allFiltered.filter((room) => !matchIds.has(room.id));
+        const ranked = source.slice().sort((first, second) =>
+            Number(favoriteRoomIds.includes(second.id)) - Number(favoriteRoomIds.includes(first.id)) || first.maxCapacity - second.maxCapacity
+        );
+        return ranked.slice(0, 3);
+    };
+
+    const handleShare = (room) => {
+        const shareText = `어디서 하냥 - ${room.title}`;
+        if (navigator.share) {
+            navigator.share({ title: "어디서 하냥", text: shareText }).catch((error) => {
+                if (error.name !== "AbortError") console.error("공유에 실패했습니다.", error);
+            });
+        } else if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(shareText)
+                .then(() => window.alert("공간 정보가 복사되었습니다."))
+                .catch((error) => {
+                    console.error("공간 정보를 복사하지 못했습니다.", error);
+                    window.alert(shareText);
+                });
+        } else {
+            window.alert(shareText);
+        }
+    };
+
+    const handleLocation = (room) => {
+        const query = encodeURIComponent(`한양대학교 ERICA ${room.building}`);
+        window.open(`https://map.naver.com/p/search/${query}`, "_blank", "noopener,noreferrer");
+    };
+
+    const getReservationRoom = (reservation) => {
+        const room = ALL_ROOMS.find((item) => item.id === reservation.roomId);
+        if (!room) {
+            console.error("예약 공간을 찾을 수 없습니다.", reservation.roomId);
+            return {
+                id: reservation.roomId,
+                title: reservation.title,
+                image: reservation.image,
+                maxCapacity: reservation.people,
+                timeRange: `${reservation.startTime} ~ ${reservation.endTime}`
+            };
+        }
+        return {
+            ...room,
+            time: `${reservation.startTime} ~ ${reservation.endTime}`,
+            timeRange: "",
+            reservationDate: reservation.date,
+            reservationPeople: reservation.people
+        };
+    };
+
+    const moveCalendarWeek = (days) => {
+        const date = parseLocalDate(calendarDate);
+        date.setDate(date.getDate() + days);
+        const nextDate = formatLocalDate(date);
+        if (parseLocalDate(nextDate)) {
+            setSelectedDate(nextDate < todayDate ? todayDate : nextDate);
+        }
+    };
+
+    const weekStart = parseLocalDate(calendarDate);
+    weekStart.setDate(weekStart.getDate() - weekStart.getDay());
+    const visibleWeek = WEEKDAY_NAMES.map((day, index) => {
+        const date = new Date(weekStart);
+        date.setDate(weekStart.getDate() + index);
+        return { day, date, value: formatLocalDate(date) };
+    });
+
+    // 앱 내부 컴포넌트
+    const bookingSlots = selectedRoom && !isCancelMode
+        ? getAvailableSlots(selectedRoom, bookingDate, reservations)
+        : [];
+    const bookingTimeAvailable = bookingSlots.some((slot) => slot.startTime === bookingTime);
+    const confirmationError = reservationError || (!isCancelMode && bookingTime && !bookingTimeAvailable
+        ? "선택한 시간은 이용할 수 없습니다. 다른 시간을 선택해 주세요."
+        : "");
+    const confirmationModal = selectedRoom && (
             <div className="modal-overlay">
-                <div className="modal-box">
-                    <div className="modal-title">{isCancelMode ? '예약을 취소하시겠습니까?' : '예약 하시겠습니까?'}</div>
-                    <div className="modal-sub">(유의사항 안내문)</div>
+                <div className="modal-box" ref={confirmationRef} tabIndex={-1} role="dialog"
+                    aria-modal="true" aria-labelledby="confirmation-title" aria-busy={savingReservation}
+                    onKeyDown={handleConfirmationKeys}>
+                    <div className="modal-title" id="confirmation-title">{isCancelMode ? '예약을 취소하시겠습니까?' : '예약 하시겠습니까?'}</div>
+                    <div className="modal-sub">{isCancelMode ? '취소된 예약은 예약 취소 내역에서 확인할 수 있습니다.' : `한 번에 ${BOOKING_DURATION_LABEL}씩 예약할 수 있습니다.`}</div>
                     <div className="modal-info">
-                        2025.10.21 / {selectedRoom.time || selectedRoom.timeRange || "12:00"} / 4명<br/>
-                        {selectedRoom.title}
+                        {isCancelMode && selectedReservation ? (
+                            <>
+                                {formatDisplayDate(selectedReservation.date)} / {selectedReservation.startTime} ~ {selectedReservation.endTime} / {selectedReservation.people}명<br/>
+                                {selectedRoom.title}
+                            </>
+                        ) : (
+                            <>
+                                이용 가능 시간대: {selectedRoom.timeRange || "정보 없음"}<br/>
+                                최대 수용 인원: {selectedRoom.maxCapacity}명<br/>
+                                {selectedRoom.title}
+                            </>
+                        )}
                     </div>
+                    {!isCancelMode && (
+                        <div className="booking-fields">
+                            <label>예약 날짜
+                                <input
+                                    type="date"
+                                    disabled={savingReservation}
+                                    min={todayDate}
+                                    value={bookingDate}
+                                    onChange={(event) => {
+                                        const nextDate = event.target.value;
+                                        const nextSlots = getAvailableSlots(selectedRoom, nextDate, reservations);
+                                        setBookingDate(nextDate);
+                                        if (parseLocalDate(nextDate) && nextDate >= todayDate) {
+                                            setSelectedDate(nextDate);
+                                        }
+                                        setBookingTime(nextSlots.length ? nextSlots[0].startTime : '');
+                                        setReservationError('');
+                                    }}
+                                />
+                            </label>
+                            <label>예약 시간 ({BOOKING_DURATION_LABEL})
+                                <select value={bookingTimeAvailable ? bookingTime : ''} disabled={savingReservation}
+                                    onChange={(event) => { setBookingTime(event.target.value); setReservationError(''); }}>
+                                    {!!bookingSlots.length && !bookingTimeAvailable && <option value="" disabled>예약 시간을 선택해 주세요</option>}
+                                    {bookingSlots.length ? bookingSlots.map((slot) => (
+                                        <option key={slot.startTime} value={slot.startTime}>{slot.startTime} ~ {slot.endTime}</option>
+                                    )) : <option value="">예약 가능한 시간이 없습니다</option>}
+                                </select>
+                            </label>
+                            <label>사용 인원 (최대 {selectedRoom.maxCapacity}명)
+                                <input
+                                    type="number"
+                                    disabled={savingReservation}
+                                    min="1"
+                                    max={selectedRoom.maxCapacity}
+                                    step="1"
+                                    value={bookingPeople}
+                                    onChange={(event) => { setBookingPeople(event.target.value); setReservationError(''); }}
+                                />
+                            </label>
+                        </div>
+                    )}
+                    {confirmationError && <div className="reservation-error" role="alert">{confirmationError}</div>}
                     <div className="modal-btn-row">
-                        <button className="btn-modal-cancel" onClick={() => { setShowConfirmModal(false); setIsCancelMode(false); }}>취소</button>
-                        <button className="btn-modal-confirm" onClick={isCancelMode ? handleRealCancel : handleRealReservation}>확인</button>
+                        <button className="btn-modal-cancel" disabled={savingReservation} onClick={closeConfirmation}>취소</button>
+                        <button className="btn-modal-confirm" disabled={savingReservation || (!isCancelMode && !bookingTimeAvailable)}
+                            onClick={isCancelMode ? handleRealCancel : handleRealReservation}>확인</button>
                     </div>
                 </div>
             </div>
-        );
-    };
-
-    const NavBar = () => (
-        <div className="nav-bar">
-            <div className={`nav-item ${activeTab === 'home' ? 'active' : ''}`} onClick={()=>switchTab('home')}>
-                <img src={ICONS.nav.home} className="nav-icon-img" /><span>홈</span>
-            </div>
-            <div className={`nav-item ${activeTab === 'search' ? 'active' : ''}`} onClick={()=>switchTab('search')}>
-                <img src={ICONS.nav.search} className="nav-icon-img" /><span>공간 찾기</span>
-            </div>
-            <div className={`nav-item ${activeTab === 'fav' ? 'active' : ''}`} onClick={()=>switchTab('fav')}>
-                <img src={ICONS.nav.fav} className="nav-icon-img" /><span>즐겨 찾기</span>
-            </div>
-            <div className={`nav-item ${activeTab === 'history' ? 'active' : ''}`} onClick={()=>switchTab('history')}>
-                <img src={ICONS.nav.history} className="nav-icon-img" /><span>예약 내역</span>
-            </div>
-        </div>
     );
 
-    // --- RENDER LOGIC ---
+    // 렌더링 로직
 
     if(screen === 'SPLASH') {
         return <div className="app-container"><div className="splash-screen"><img src={ICONS.header.logowhite} className="splash-logo" /></div></div>
     }
 
-    if (viewMode === 'success' && selectedRoom) return <ReservationSuccess room={selectedRoom} onConfirm={() => switchTab('home')} />;
-    if (viewMode === 'canceled' && selectedRoom) return <ReservationCanceled room={selectedRoom} onConfirm={() => switchTab('history')} />;
+    if (viewMode === 'success' && selectedRoom && completedReservation) {
+        return <ReservationSuccess room={selectedRoom} reservation={completedReservation} onConfirm={() => switchTab('home')} />;
+    }
+    if (viewMode === 'canceled' && selectedRoom && completedReservation) {
+        return <ReservationCanceled room={selectedRoom} reservation={completedReservation} onConfirm={() => { setHistoryTab('canceled'); switchTab('history'); }} />;
+    }
+
+    if (viewMode === 'notifications') {
+        return (
+            <div className="app-container">
+                <NotificationCenter
+                    notifications={notifications}
+                    unreadCount={unreadNotificationCount}
+                    error={notificationError}
+                    onBack={() => setViewMode('list')}
+                    onMarkRead={(id) => markNotificationsRead((item) => item.id === id)}
+                    onMarkAllRead={() => markNotificationsRead(() => true)}
+                />
+                <NavBar activeTab={activeTab} onNavigate={switchTab} />
+            </div>
+        );
+    }
+
+    if (viewMode === 'profile') {
+        return (
+            <div className="app-container">
+                <ProfileCenter
+                    reservationsCount={reservations.length}
+                    favoritesCount={favoriteRoomIds.length}
+                    onBack={() => setViewMode('list')}
+                    onOpenHistory={() => { setHistoryTab('confirmed'); switchTab('history'); }}
+                    onOpenFavorites={() => switchTab('fav')}
+                />
+                <NavBar activeTab={activeTab} onNavigate={switchTab} />
+            </div>
+        );
+    }
     
     if (viewMode === 'detail' && selectedRoom) {
+        const reservation = reservations.find((item) => item.id === selectedReservation?.id) ?? selectedReservation;
+        const canCancel = activeTab === 'history' && reservation?.status === "confirmed";
         return (
             <div className="app-container">
                 <DetailView 
                     room={selectedRoom} 
                     onBack={() => setViewMode('list')} 
-                    onReserve={activeTab === 'history' ? () => handleCancelReservation() : () => clickReserveButton(selectedRoom)} 
+                    onReserve={canCancel ? handleCancelReservation : () => clickReserveButton(selectedRoom)}
                     isFromHistory={activeTab === 'history'}
                     activeTab={activeTab}
+                    reservation={reservation}
+                    isFavorite={favoriteRoomIds.includes(selectedRoom.id)}
+                    onToggleFavorite={toggleFavorite}
+                    onShare={() => handleShare(selectedRoom)}
+                    onLocation={() => handleLocation(selectedRoom)}
                 />
-                {showConfirmModal && <ConfirmationModal />}
-                <NavBar />
+                {showConfirmModal && confirmationModal}
+                <NavBar activeTab={activeTab} onNavigate={switchTab} />
             </div>
         );
     }
 
     let tabContent;
+    const hasActiveFilters = selectedPurposeTags.some((tag) => tag !== "전체") || selectedEquipmentTags.length > 0;
+    const searchTerm = searchQuery.trim();
 
-    // --- TABS ---
     if (activeTab === 'search') {
-        if (!searchQuery.trim()) {
-            // Recent Searches (No query yet)
+        if (!searchTerm && !hasActiveFilters && !showAllRooms) {
             tabContent = (
                 <>
-                    <div className="recent-search-header"><div className="recent-search-title">최근 검색 장소</div><div className="recent-search-delete-all">전체 삭제</div></div>
+                    <div className="recent-search-header">
+                        <div className="recent-search-title">최근 검색 장소</div>
+                        <button type="button" className="plain-button recent-search-delete-all" onClick={() => setRecentSearches([])}>전체 삭제</button>
+                    </div>
                     <div className="recent-search-list">
-                        {recentSearches.map((term, i) => (
-                            <div key={i} className="recent-search-item" onClick={() => setSearchQuery(term)}>
+                        {recentSearches.length ? recentSearches.map((term, index) => (
+                            <button type="button" key={`${term}-${index}`} className="plain-button recent-search-item" onClick={() => setSearchQuery(term)}>
                                 <span className="recent-search-icon">🕒</span><span className="recent-search-term">{term}</span>
-                            </div>
-                        ))}
+                            </button>
+                        )) : <div className="empty-message">최근 검색 장소가 없습니다.</div>}
                     </div>
                 </>
             );
         } else {
-            // Search Results
-            // LOGIC UPDATED: Always show ALT rooms as "Recommendations" (no filter)
-            // But filter the LIST rooms strictly.
-            const filteredAlt = SEARCH_ALT_ROOMS; 
-            const filteredList = SEARCH_LIST_ROOMS.filter(r => r.title.includes(searchQuery));
-            
-            // Logic: Show results if we have matches OR if we have alternatives (which we always do now)
-            if (filteredAlt.length > 0 || filteredList.length > 0) {
-                tabContent = (
-                    <>
-                        {filteredAlt.length > 0 && (
-                            <>
-                                <div className="search-section-title"><span>대체 공간 추천</span><span className="sort-badge">정렬 기능</span></div>
-                                {filteredAlt.map(room => <CommonRoomCard key={room.id} room={room} type="blue" onBtn1Click={() => goDetail(room)} onBtn2Click={() => clickReserveButton(room)} />)}
-                            </>
+            const compareRooms = (first, second) =>
+                (sortByCapacity ? first.maxCapacity - second.maxCapacity : 0) || first.title.localeCompare(second.title, "ko");
+            const filteredRooms = getFilteredRooms(searchTerm);
+            const sortedRooms = filteredRooms.sort(compareRooms);
+            const recommendedRooms = searchTerm ? getRecommendedRooms(sortedRooms, getFilteredRooms("")).sort(compareRooms) : [];
+            const emptyMessage = searchTerm
+                ? `“${searchTerm}” ${hasActiveFilters ? "검색어와 필터 조건에 맞는" : "검색어에 맞는"} 공간이 없습니다.`
+                : showAllRooms ? "등록된 공간이 없습니다." : "선택한 필터 조건에 맞는 공간이 없습니다.";
+            tabContent = (
+                <>
+                    <div className="search-results-toolbar">
+                        <span>{showAllRooms ? "전체 공간" : searchTerm ? "검색 결과" : "필터 결과"}</span>
+                        {(recommendedRooms.length > 0 || sortedRooms.length > 0) && (
+                            <button
+                                className="sort-badge"
+                                onClick={() => setSortByCapacity((previous) => !previous)}
+                                aria-label={`정렬 기준: ${sortByCapacity ? "수용 인원순" : "이름순"}. 눌러서 변경`}
+                            >
+                                {sortByCapacity ? "수용 인원순" : "이름순"}
+                            </button>
                         )}
-                        {filteredList.length > 0 ? (
-                            <>
-                                <div className="search-section-title search-section-title-margin"><span>가능한 공간 리스트</span></div>
-                                {filteredList.map(room => <CommonRoomCard key={room.id} room={room} type="green" onBtn1Click={() => goDetail(room)} onBtn2Click={() => clickReserveButton(room)} />)}
-                            </>
-                        ) : (
-                            // Show message if List is empty (but Alt is shown above)
-                            <div className="search-no-results" style={{padding: '20px', textAlign:'center', color:'#888', fontSize:'13px'}}>
-                                "{searchQuery}"에 대한 정확한 매칭이 없습니다.<br/>위의 추천 공간을 확인해보세요.
+                    </div>
+                    {recommendedRooms.length > 0 && (
+                        <>
+                            <div className="search-section-title">
+                                <span>대체 공간 추천</span>
                             </div>
-                        )}
-                    </>
-                );
-            }
+                            {recommendedRooms.map((room) => (
+                                <CommonRoomCard
+                                    key={room.id}
+                                    room={room}
+                                    type="blue"
+                                    isFavorite={favoriteRoomIds.includes(room.id)}
+                                    onToggleFavorite={toggleFavorite}
+                                    onBtn1Click={() => goDetail(room)}
+                                    onBtn2Click={() => clickReserveButton(room)}
+                                />
+                            ))}
+                        </>
+                    )}
+                    {sortedRooms.length > 0 ? (
+                        <>
+                            {!showAllRooms && (
+                                <div className="search-section-title search-section-title-margin">
+                                    <span>가능한 공간 리스트</span>
+                                </div>
+                            )}
+                            {sortedRooms.map((room) => (
+                                <CommonRoomCard
+                                    key={room.id}
+                                    room={room}
+                                    type="green"
+                                    isFavorite={favoriteRoomIds.includes(room.id)}
+                                    onToggleFavorite={toggleFavorite}
+                                    onBtn1Click={() => goDetail(room)}
+                                    onBtn2Click={() => clickReserveButton(room)}
+                                />
+                            ))}
+                        </>
+                    ) : (
+                        <div className="search-no-results">
+                            {emptyMessage}
+                            {recommendedRooms.length > 0 && <><br/>대체 공간 추천을 확인해보세요.</>}
+                        </div>
+                    )}
+                </>
+            );
         }
 
     } else if (activeTab === 'fav') {
+        const favorites = ALL_ROOMS.filter((room) => favoriteRoomIds.includes(room.id));
         tabContent = (
             <>
                 <div className="fav-section-label">즐겨찾기</div>
-                {SEARCH_ALT_ROOMS.map(room => <CommonRoomCard key={room.id} room={{...room, isFav: true}} type="blue" onBtn1Click={() => goDetail(room)} onBtn2Click={() => clickReserveButton(room)} />)}
+                {favorites.length ? favorites.map((room) => (
+                    <CommonRoomCard
+                        key={room.id}
+                        room={room}
+                        type="blue"
+                        isFavorite
+                        onToggleFavorite={toggleFavorite}
+                        onBtn1Click={() => goDetail(room)}
+                        onBtn2Click={() => clickReserveButton(room)}
+                    />
+                )) : <div className="empty-message">즐겨찾기한 공간이 없습니다.</div>}
                 <div className="recent-section-label">최근 사용</div>
                 <div className="content-margin-top">
-                    {RECENT_USAGE_DATA.map(room => <CommonRoomCard key={room.id} room={{...room, label: 'recent'}} type="green" onBtn1Click={() => goDetail(room)} onBtn2Click={() => clickReserveButton(room)} />)}
+                    {RECENT_USAGE_DATA.map((item) => {
+                        const room = ALL_ROOMS.find((candidate) => candidate.title === item.title);
+                        return room ? (
+                            <CommonRoomCard
+                                key={room.id}
+                                room={{ ...room, label: 'recent' }}
+                                type="green"
+                                isFavorite={favoriteRoomIds.includes(room.id)}
+                                onToggleFavorite={toggleFavorite}
+                                onBtn1Click={() => goDetail(room)}
+                                onBtn2Click={() => clickReserveButton(room)}
+                            />
+                        ) : null;
+                    })}
                 </div>
-                <button className="btn-more-wide">더 보기</button>
+                <button className="btn-more-wide" onClick={openAllRooms}>더 보기</button>
             </>
         );
 
     } else if (activeTab === 'history') {
+        const visibleReservations = reservations.filter((reservation) =>
+            reservation.status === (historyTab === 'confirmed' ? "confirmed" : "canceled")
+        );
         tabContent = (
             <>
                 <div className="history-tabs">
-                    <div className={`history-tab-item ${historyTab === 'confirmed' ? 'active' : ''}`} onClick={()=>setHistoryTab('confirmed')}>예약 확인</div>
-                    <div className={`history-tab-item ${historyTab === 'canceled' ? 'active' : ''}`} onClick={()=>setHistoryTab('canceled')}>예약 취소</div>
+                    <button type="button" className={`plain-button history-tab-item ${historyTab === 'confirmed' ? 'active' : ''}`}
+                        aria-pressed={historyTab === 'confirmed'} onClick={() => setHistoryTab('confirmed')}>예약 확인</button>
+                    <button type="button" className={`plain-button history-tab-item ${historyTab === 'canceled' ? 'active' : ''}`}
+                        aria-pressed={historyTab === 'canceled'} onClick={() => setHistoryTab('canceled')}>예약 취소</button>
                 </div>
-                <div className="content-inner content-inner-padding"> 
-                    {historyTab === 'confirmed' ? (
-                        HISTORY_CONFIRMED.map(room => (
-                            <CommonRoomCard key={room.id} room={room} type="green" btn1="상세 보기" btn2={null} onBtn1Click={() => goDetail(room)} />
-                        ))
-                    ) : (
-                        <div className="empty-message">취소된 예약 내역이 없습니다.</div>
-                    )}
+                <div className="content-inner content-inner-padding">
+                    {visibleReservations.length ? visibleReservations.map((reservation) => {
+                        const room = getReservationRoom(reservation);
+                        return (
+                            <CommonRoomCard
+                                key={reservation.id}
+                                room={room}
+                                type="green"
+                                btn1="상세 보기"
+                                btn2={null}
+                                isFavorite={favoriteRoomIds.includes(reservation.roomId)}
+                                onToggleFavorite={toggleFavorite}
+                                onBtn1Click={() => goDetail(getReservationRoom(reservation), reservation)}
+                            />
+                        );
+                    }) : <div className="empty-message">{historyTab === 'confirmed' ? "예약 내역이 없습니다." : "취소된 예약 내역이 없습니다."}</div>}
                 </div>
             </>
         );
 
     } else {
-        // HOME TAB
         tabContent = (
             <>
                 <div className="horizontal-section">
-                    <div className="section-header-row"><span className="see-more">더보기</span></div>
-                    <div className="horizontal-scroll">{RECENT_ROOMS.map(room => (
-                        <div key={room.id} className="mini-card">
-                            <div className="mini-card-img">
-                                <img src={room.image} className="mini-card-img-inner" />
-                                <img src={room.isFav ? ICONS.actions.starOn : ICONS.actions.starOff} className="mini-fav-icon" />
-                                {room.label && <div className="mini-card-label">{room.label}</div>}
+                    <div className="section-header-row"><button type="button" className="plain-button see-more" onClick={openAllRooms}>더보기</button></div>
+                    <div className="horizontal-scroll">{RECENT_ROOMS.map((item) => {
+                        const room = ALL_ROOMS.find((candidate) => candidate.title === item.title);
+                        if (!room) return null;
+                        const isFavorite = favoriteRoomIds.includes(room.id);
+                        return (
+                            <div key={room.id} className="mini-card">
+                                <div className="mini-card-img">
+                                    <img src={room.image} className="mini-card-img-inner" alt={room.title} />
+                                    <button type="button" className="plain-button mini-fav-icon mini-fav-icon-pointer"
+                                        aria-label={`${room.title} 즐겨찾기`} aria-pressed={isFavorite}
+                                        onClick={() => toggleFavorite(room)}>
+                                        <img src={isFavorite ? ICONS.actions.starOn : ICONS.actions.starOff} alt="" />
+                                    </button>
+                                    {item.label && <div className="mini-card-label">{item.label}</div>}
+                                </div>
+                                <div className="mini-card-info">
+                                    <div className="mini-card-title">{room.title}</div>
+                                    <button className="btn-mini-reserve" onClick={() => clickReserveButton(room)}>예약하기</button>
+                                </div>
                             </div>
-                            <div className="mini-card-info">
-                                <div className="mini-card-title">{room.title}</div>
-                                <button className="btn-mini-reserve" onClick={() => clickReserveButton(room)}>예약하기</button>
-                            </div>
-                        </div>
-                    ))}</div>
+                        );
+                    })}</div>
                 </div>
                 <div className="date-section">
-                    <div className="year-month">2025.10</div>
-                    <div className="week-row">{WEEK_DAYS.map((d, i) => (<div key={i} className={`day-item ${d.isSelected ? 'selected' : ''}`}><span className={`day-name ${d.isRed?'red':''} ${d.isBlue?'blue':''}`}>{d.day}</span><span className="day-number">{d.date}</span></div>))}</div>
+                    <div className="calendar-month-row">
+                        <button className="calendar-nav-button" aria-label="이전 주" disabled={formatLocalDate(weekStart) <= todayDate} onClick={() => moveCalendarWeek(-7)}>‹</button>
+                        <div className="year-month">{calendarDate.slice(0, 7).replace("-", ".")}</div>
+                        <button className="calendar-nav-button" aria-label="다음 주" onClick={() => moveCalendarWeek(7)}>›</button>
+                    </div>
+                    <div className="week-row">
+                        {visibleWeek.map((day) => (
+                            <button
+                                key={day.value}
+                                className={`day-item ${day.value === calendarDate ? 'selected' : ''}`}
+                                disabled={day.value < todayDate || !parseLocalDate(day.value)}
+                                onClick={() => setSelectedDate(day.value)}
+                            >
+                                <span className={`day-name ${day.date.getDay() === 0 ? 'red' : ''} ${day.date.getDay() === 6 ? 'blue' : ''}`}>{day.day}</span>
+                                <span className="day-number">{day.date.getDate()}</span>
+                            </button>
+                        ))}
+                    </div>
                 </div>
                 <div className="list-section">
-                    {HOME_LIST_ROOMS.map(room => (
-                        <HomeListCard key={room.id} room={room} onClick={() => goDetail(room)} />
-                    ))}
+                    {HOME_LIST_ROOMS.map((item) => {
+                        const room = ALL_ROOMS.find((candidate) => candidate.title === item.title);
+                        return room ? <HomeListCard key={room.id} room={room} onClick={() => goDetail(room)} /> : null;
+                    })}
                 </div>
             </>
         );
@@ -587,21 +1388,35 @@ const App = () => {
         <div className="app-container">
             <CommonHeader 
                 searchQuery={searchQuery}
-                setSearchQuery={setSearchQuery}
-                setActiveTab={setActiveTab}
-                setViewMode={setViewMode}
-                showFilter={showFilter}
-                setShowFilter={setShowFilter}
-                activeTab={activeTab}
+                onSearchChange={(value) => { setSearchQuery(value); setShowAllRooms(false); switchTab('search'); }}
+                onSearchFocus={() => switchTab('search')}
+                onSearch={() => { recordSearch(searchQuery); switchTab('search'); }}
+                filterButtonRef={filterButtonRef}
+                showFilter={Boolean(filterDraft)}
+                onToggleFilter={toggleFilter}
+                unreadNotificationCount={unreadNotificationCount}
+                onNotifications={() => { setFilterDraft(null); setNotificationError(''); setViewMode('notifications'); }}
+                onProfile={() => { setFilterDraft(null); setViewMode('profile'); }}
             />
             
-            <div className="content">
-                {showFilter && <GlobalFilterOverlay selectedTags={selectedTags} toggleTag={toggleTag} resetTags={() => setSelectedTags([])} closeFilter={() => setShowFilter(false)} />}
-                {showConfirmModal && <ConfirmationModal />}
-                {tabContent}
-            </div>
+            {filterDraft ? (
+                <GlobalFilterOverlay
+                    selectedPurposeTags={filterDraft.purpose}
+                    selectedEquipmentTags={filterDraft.equipment}
+                    togglePurposeTag={togglePurposeTag}
+                    toggleEquipmentTag={toggleEquipmentTag}
+                    resetTags={() => setFilterDraft({ purpose: ["전체"], equipment: [] })}
+                    closeFilter={closeFilter}
+                    applyFilters={applyFilters}
+                />
+            ) : (
+                <div className="content">
+                    {showConfirmModal && confirmationModal}
+                    {tabContent}
+                </div>
+            )}
             
-            <NavBar />
+            <NavBar activeTab={activeTab} onNavigate={switchTab} />
         </div>
     );
 };const root = ReactDOM.createRoot(document.getElementById('root'));
