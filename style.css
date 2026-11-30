@@ -430,10 +430,6 @@
     margin-bottom: 10px;
 }
 
-.search-section-title-margin {
-    margin-top: 10px;
-}
-
 .content-margin-top {
     margin-top: 10px;
 }
@@ -1058,7 +1054,8 @@
     text-align: left;
 }
 
-.booking-fields label {
+.booking-fields label,
+.search-booking-fields label {
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -1068,8 +1065,11 @@
 }
 
 .booking-fields input,
-.booking-fields select {
+.booking-fields select,
+.search-booking-fields input,
+.search-booking-fields select {
     width: 100%;
+    min-width: 0;
     min-height: 40px;
     padding: 8px 10px;
     border: 1px solid #d5dce2;
@@ -1115,11 +1115,6 @@
 .modal-info,
 .success-room-time {
     overflow-wrap: anywhere;
-}
-
-.booking-fields input,
-.booking-fields select {
-    min-width: 0;
 }
 
 .startup-status,
@@ -1190,6 +1185,47 @@
     color: var(--text-gray);
     font-size: 11px;
     line-height: 1.45;
+}
+
+.search-booking-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+    margin: 12px 20px 6px;
+    padding: 10px;
+    border: 1px solid #d5dce2;
+    border-radius: 8px;
+    background: #f8fafc;
+}
+
+.search-booking-fields legend {
+    padding: 0 4px;
+    color: var(--slate-btn);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.search-booking-fields p {
+    grid-column: 1 / -1;
+    color: var(--text-gray);
+    font-size: 12px;
+}
+
+.search-availability-note {
+    margin: 8px 20px;
+    color: var(--text-gray);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.search-card-slot {
+    color: var(--primary-dark);
+    font-weight: 700;
+}
+
+.search-card.unavailable {
+    background: #f2f4f6;
 }
 
 .search-results-toolbar {
@@ -1513,7 +1549,9 @@
 
     .search-input-fancy,
     .booking-fields input,
-    .booking-fields select {
+    .booking-fields select,
+    .search-booking-fields input,
+    .search-booking-fields select {
         font-size: 16px;
     }
 }

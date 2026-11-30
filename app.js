@@ -70,8 +70,10 @@ const RECENT_USAGE_DATA = [
 ];
 
 const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const BOOKING_DURATION_MINUTES = 60;
-const BOOKING_DURATION_LABEL = `${BOOKING_DURATION_MINUTES / 60}시간`;
+const DEFAULT_BOOKING_DURATION = 60;
+const BOOKING_DURATIONS = new Map([[60, "1시간"], [90, "1시간 30분"], [120, "2시간"]]);
+const BOOKING_STEP_MINUTES = 30;
+const DEFAULT_SEARCH_BOOKING = { date: null, startTime: "", duration: DEFAULT_BOOKING_DURATION, people: 1 };
 
 const TAGS_PURPOSE = ["전체", "팀 프로젝트", "개인 학습", "동아리 활동", "면접/발표 연습", "기타"];
 const TAGS_EQUIP = ["화이트보드", "빔프로젝터", "모니터", "멀티 콘센트", "기타"];
@@ -163,6 +165,8 @@ const DEFAULT_SEARCHES = ["학생복지관", "학술정보관", "소프트웨어
 const MAX_SEARCH_LENGTH = 200;
 const ACTIVITY_READ_ERROR = "저장된 예약 기록을 읽을 수 없습니다. 원본 기록은 보존되며 예약 변경은 일시 중지됩니다.";
 const STORAGE_LOCK_ERROR = "동시 사용을 보호할 수 없습니다. HTTPS 또는 localhost의 지원 브라우저에서 다시 시도해 주세요.";
+const ACTIVITY_SYNC_ERROR = "다른 탭의 변경 사항이 아직 동기화되지 않았습니다. 잠시 후 다시 시도해 주세요.";
+const ACTIVITY_REVISION_LOCK = `${STORAGE_KEYS.activity}:revision:`;
 const supportsStorageLocks = () => typeof navigator.locks?.request === "function";
 
 const readStoredArray = (key, fallback = []) => {
@@ -226,6 +230,7 @@ const readActivity = () => {
     }
     const notifications = Array.isArray(activity.notifications) ? activity.notifications : [];
     return {
+        revision: Number.isSafeInteger(activity.revision) && activity.revision > 0 ? activity.revision : 0,
         reservations,
         invalidReservations,
         issue: invalidReservations.length ? "일부 예약 기록을 표시할 수 없습니다. 원본 기록은 보존됩니다." : "",
@@ -234,6 +239,41 @@ const readActivity = () => {
             .map((item) => ({ ...item, createdAt: typeof item.createdAt === "string" ? item.createdAt : "", isRead: item.isRead === true }))
     };
 };
+
+const readLatestActivity = async () => {
+    // A lock can be granted before a different tab's localStorage cache has received the last write.
+    const { held } = await navigator.locks.query();
+    const latestRevision = Math.max(0, ...held.filter(({ name }) => name.startsWith(ACTIVITY_REVISION_LOCK))
+        .map(({ name }) => Number(name.slice(ACTIVITY_REVISION_LOCK.length))).filter(Number.isSafeInteger));
+    const current = readActivity();
+    if (current.revision >= latestRevision) return current;
+
+    return new Promise((resolve, reject) => {
+        const finish = () => {
+            clearTimeout(timeout);
+            window.removeEventListener('storage', sync);
+        };
+        const sync = (event) => {
+            if (event.key !== STORAGE_KEYS.activity && event.key !== null) return;
+            try {
+                const latest = readActivity();
+                if (latest.revision < latestRevision) return;
+                finish();
+                resolve(latest);
+            } catch (error) {
+                finish();
+                reject(error);
+            }
+        };
+        const timeout = setTimeout(() => { finish(); reject(new Error(ACTIVITY_SYNC_ERROR)); }, 2000);
+        window.addEventListener('storage', sync);
+    });
+};
+
+const holdActivityRevision = (revision) => new Promise((acquired, reject) => {
+    navigator.locks.request(`${ACTIVITY_REVISION_LOCK}${revision}`, () => new Promise((release) => acquired(release)))
+        .catch(reject);
+});
 
 const loadActivity = () => {
     try {
@@ -279,9 +319,9 @@ const getRoomTimeWindow = (room) => {
     return start !== null && end !== null && start < end ? { start, end } : null;
 };
 
-const getAvailableSlots = (room, date, reservations, now = new Date()) => {
+const getAvailableSlots = (room, date, duration, reservations, now) => {
     const hours = getRoomTimeWindow(room);
-    if (!hours) return [];
+    if (!hours || !BOOKING_DURATIONS.has(duration)) return [];
     const today = formatLocalDate(now);
     if (!parseLocalDate(date) || date < today) return [];
     const isToday = date === today;
@@ -290,19 +330,27 @@ const getAvailableSlots = (room, date, reservations, now = new Date()) => {
         .filter((reservation) => reservation.status === "confirmed" && reservation.roomId === room.id && reservation.date === date)
         .map((reservation) => [toMinutes(reservation.startTime), toMinutes(reservation.endTime)]);
     const slots = [];
-    for (let start = hours.start; start + BOOKING_DURATION_MINUTES <= hours.end; start += 30) {
+    for (let start = hours.start; start + duration <= hours.end; start += BOOKING_STEP_MINUTES) {
         if (isToday && start <= currentMinutes) continue;
-        const end = start + BOOKING_DURATION_MINUTES;
+        const end = start + duration;
         const hasConflict = occupied.some(([existingStart, existingEnd]) => existingStart < end && existingEnd > start);
         if (!hasConflict) slots.push({ startTime: formatTime(start), endTime: formatTime(end) });
     }
     return slots;
 };
 
+const BookingDurationField = ({ value, onChange, disabled }) => (
+    <label>이용 시간
+        <select name="duration" value={value} disabled={disabled} onChange={(event) => onChange(Number(event.target.value))}>
+            {[...BOOKING_DURATIONS].map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}
+        </select>
+    </label>
+);
+
 // ==========================================
 // 2. 공통 공간 카드 컴포넌트 (검색/즐겨찾기/내역)
 // ==========================================
-const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click, isFavorite = room.isFav || false, onToggleFavorite, focusKey }) => {
+const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '예약하기', onBtn1Click, onBtn2Click, isFavorite = room.isFav || false, onToggleFavorite, focusKey, availableSlot }) => {
     return (
         <div className={`search-card ${type}`}>
             {onToggleFavorite && <button type="button" className="plain-button star-img-btn"
@@ -317,7 +365,8 @@ const CommonRoomCard = ({ room, type = 'green', btn1 = '상세 보기', btn2 = '
                     <div className="sc-title">{room.title}</div>
                     {room.capacity && <div>👤 {room.capacity}</div>}
                     {room.time && <div>🕒 {room.time}</div>}
-                    {room.timeRange && <div>🕒 이용 가능 시간대: {room.timeRange}</div>}
+                    {room.timeRange && <div>🕒 운영 시간: {room.timeRange}</div>}
+                    {availableSlot && <div className="search-card-slot">예약 가능: {availableSlot.startTime} ~ {availableSlot.endTime}</div>}
                     {room.equip && <div>💻 {room.equip}</div>}
                 </div>
             </div>
@@ -344,7 +393,7 @@ const HomeListCard = ({ room, onClick }) => {
             <span className="home-room-content">
                 <span className="home-room-title">{room.title}</span>
                 <span className="home-room-time">{room.timeRange}</span>
-                <span className="home-room-detail">1회 예약 시간: {BOOKING_DURATION_LABEL}</span>
+                <span className="home-room-detail">1회 최대 2시간 (시연용)</span>
                 <span className="home-room-detail">
                     빔프로젝터 여부: <span className={room.projector === '없음' ? 'text-red' : room.projector === '있음' ? 'text-blue' : ''}>({room.projector})</span>
                 </span>
@@ -389,7 +438,7 @@ const DetailView = ({ room, titleRef, onBack, onReserve, isFromHistory = false, 
                                 </>
                             ) : (
                                 <>
-                                    <div>🕒 이용 가능 시간대: {room.timeRange || "시간 정보 없음"}</div>
+                                <div>🕒 운영 시간: {room.timeRange || "시간 정보 없음"}</div>
                                     <div className="detail-user-count">👤 수용 인원: 최대 {room.maxCapacity}명</div>
                                 </>
                             )}
@@ -420,7 +469,7 @@ const DetailView = ({ room, titleRef, onBack, onReserve, isFromHistory = false, 
                 <div className="detail-section-label">예약 규정</div>
                 <div className="detail-info-box">
                     <ul className="rules-list">
-                        <li>1. 한 번에 {BOOKING_DURATION_LABEL}씩 예약할 수 있습니다.</li>
+                        <li>1. 시연용 예약은 한 번에 최대 2시간까지 가능합니다.</li>
                         <li>2. 날짜를 선택하면 해당 공간에 예약 가능한 시간이 표시됩니다.</li>
                         <li>3. 예약 내역에서 확정된 예약을 취소할 수 있습니다.</li>
                     </ul>
@@ -692,11 +741,14 @@ const App = () => {
     const [now, setNow] = React.useState(() => new Date());
     const [sortByCapacity, setSortByCapacity] = React.useState(false);
     const [selectedDate, setSelectedDate] = React.useState(() => formatLocalDate(new Date()));
+    const [searchBooking, setSearchBooking] = React.useState(DEFAULT_SEARCH_BOOKING);
     const [bookingDate, setBookingDate] = React.useState(() => formatLocalDate(new Date()));
+    const [bookingDuration, setBookingDuration] = React.useState(DEFAULT_BOOKING_DURATION);
     const [bookingTime, setBookingTime] = React.useState('');
     const [bookingPeople, setBookingPeople] = React.useState(1);
     const [reservationError, setReservationError] = React.useState('');
     const [activity, setActivity] = React.useState(loadActivity);
+    const savedActivityRevision = React.useRef(null);
     const { reservations, notifications } = activity;
     const [notificationError, setNotificationError] = React.useState('');
     const [savingReservation, setSavingReservation] = React.useState(false);
@@ -705,6 +757,7 @@ const App = () => {
     const unreadNotificationCount = notifications.filter((notification) => !notification.isRead).length;
     const todayDate = formatLocalDate(now);
     const calendarDate = selectedDate >= todayDate && parseLocalDate(selectedDate) ? selectedDate : todayDate;
+    const searchDate = searchBooking.date ?? calendarDate;
 
     React.useEffect(() => {
         if (screen !== 'SPLASH') return;
@@ -723,7 +776,8 @@ const App = () => {
         dialog.focus();
         return () => {
             background.forEach((element) => { element.inert = false; });
-            if (trigger?.isConnected) trigger.focus();
+            const focusTarget = trigger?.isConnected ? trigger : document.querySelector('.nav-item[aria-current="page"]');
+            focusTarget?.focus();
         };
     }, [showConfirmModal]);
 
@@ -761,7 +815,15 @@ const App = () => {
         const syncStorage = (event) => {
             const key = event?.key ?? null;
             if (key === null || [STORAGE_KEYS.activity, STORAGE_KEYS.reservations, STORAGE_KEYS.notifications].includes(key)) {
-                setActivity(loadActivity());
+                const latest = loadActivity();
+                const saved = savedActivityRevision.current;
+                const activityCleared = event?.type === 'storage' && event.newValue === null &&
+                    (key === null || key === STORAGE_KEYS.activity);
+                if (saved && (latest.revision > saved.number || activityCleared)) {
+                    saved.release();
+                    savedActivityRevision.current = null;
+                }
+                setActivity(latest);
             }
             if (key === null || key === STORAGE_KEYS.favorites) setFavoriteRoomIds(readFavorites());
             if (key === null || key === STORAGE_KEYS.recentSearches) setRecentSearches(readRecentSearches());
@@ -794,26 +856,35 @@ const App = () => {
         if (!supportsStorageLocks()) throw new Error(STORAGE_LOCK_ERROR);
         let acquired = false;
         try {
-            await navigator.locks.request(STORAGE_KEYS.activity, () => {
+            await navigator.locks.request(STORAGE_KEYS.activity, async () => {
                 acquired = true;
                 let current;
                 try {
-                    current = readActivity();
-                } catch {
+                    current = await readLatestActivity();
+                } catch (error) {
+                    if (error.message === ACTIVITY_SYNC_ERROR) throw error;
                     throw new Error(ACTIVITY_READ_ERROR);
                 }
                 const next = update(current);
-                if (next !== current) {
-                    try {
-                        window.localStorage.setItem(STORAGE_KEYS.activity, JSON.stringify({
-                            reservations: [...next.reservations, ...current.invalidReservations],
-                            notifications: next.notifications
-                        }));
-                    } catch {
-                        throw new Error("예약 정보를 저장할 수 없습니다. 브라우저 저장 공간을 확인해 주세요.");
-                    }
+                if (next === current) {
+                    setActivity(current);
+                    return;
                 }
-                setActivity({ ...current, ...next });
+                const revision = current.revision + 1;
+                const release = await holdActivityRevision(revision);
+                try {
+                    window.localStorage.setItem(STORAGE_KEYS.activity, JSON.stringify({
+                        revision,
+                        reservations: [...next.reservations, ...current.invalidReservations],
+                        notifications: next.notifications
+                    }));
+                } catch {
+                    release();
+                    throw new Error("예약 정보를 저장할 수 없습니다. 브라우저 저장 공간을 확인해 주세요.");
+                }
+                savedActivityRevision.current?.release();
+                savedActivityRevision.current = { number: revision, release };
+                setActivity({ ...current, ...next, revision });
             });
         } catch (error) {
             if (!acquired) throw new Error(STORAGE_LOCK_ERROR);
@@ -842,6 +913,7 @@ const App = () => {
         switchTab('search');
         setSearchQuery('');
         resetFilters();
+        setSearchBooking(DEFAULT_SEARCH_BOOKING);
         setShowAllRooms(true);
     };
 
@@ -948,12 +1020,27 @@ const App = () => {
         const currentTime = new Date();
         setNow(currentTime);
         const today = formatLocalDate(currentTime);
-        const date = calendarDate < today ? today : calendarDate;
-        const slots = getAvailableSlots(room, date, reservations, currentTime);
+        const fromSearch = activeTab === 'search';
+        const date = fromSearch ? searchDate : calendarDate < today ? today : calendarDate;
+        const duration = fromSearch ? searchBooking.duration : DEFAULT_BOOKING_DURATION;
+        const slots = getAvailableSlots(room, date, duration, reservations, currentTime);
         setBookingDate(date);
-        setBookingTime(slots.length ? slots[0].startTime : '');
-        setBookingPeople(1);
+        setBookingDuration(duration);
+        setBookingTime((fromSearch && searchBooking.startTime) || slots[0]?.startTime || '');
+        setBookingPeople(fromSearch ? searchBooking.people : 1);
         setShowConfirmModal(true);
+    };
+
+    const updateBookingPeriod = (date, duration) => {
+        const currentTime = new Date();
+        const slots = getAvailableSlots(selectedRoom, date, duration, reservations, currentTime);
+        const selectedSlot = slots.find((slot) => slot.startTime === bookingTime) ?? slots[0];
+        setNow(currentTime);
+        setBookingDate(date);
+        setBookingDuration(duration);
+        if (parseLocalDate(date) && date >= formatLocalDate(currentTime)) setSelectedDate(date);
+        setBookingTime(selectedSlot?.startTime ?? '');
+        setReservationError('');
     };
 
     const handleCancelReservation = (event) => {
@@ -1032,7 +1119,7 @@ const App = () => {
             return;
         }
         submitReservationChange((latest) => {
-            const slot = getAvailableSlots(selectedRoom, bookingDate, latest)
+            const slot = getAvailableSlots(selectedRoom, bookingDate, bookingDuration, latest, new Date())
                 .find((available) => available.startTime === bookingTime);
             if (!slot) return { error: "선택한 시간은 이용할 수 없습니다. 다른 시간을 선택해 주세요." };
             const reservation = {
@@ -1063,30 +1150,14 @@ const App = () => {
         }, "canceled");
     };
 
-    const getFilteredRooms = (searchTerm) => {
-        const query = normalizeSearchText(searchTerm);
+    const getFilteredRooms = () => {
         const purposeFilters = selectedPurposeTags.filter((tag) => tag !== "전체");
         const equipmentFilters = selectedEquipmentTags;
         return ALL_ROOMS.filter((room) => {
-            const searchable = normalizeSearchText(`${room.title} ${room.building}`);
-            if (searchTerm && (!query || !searchable.includes(query))) return false;
             if (purposeFilters.length && !purposeFilters.some((purpose) => room.purposes.includes(purpose))) return false;
             if (equipmentFilters.length && !equipmentFilters.every((tag) => room.equipmentAvailability[tag] === true)) return false;
             return true;
         });
-    };
-
-    const getRecommendedRooms = (matches, allFiltered) => {
-        const matchIds = new Set(matches.map((room) => room.id));
-        const query = normalizeSearchText(searchQuery.trim());
-        const buildingMatches = allFiltered.filter((room) =>
-            query && normalizeSearchText(room.building).includes(query) && !matchIds.has(room.id)
-        );
-        const source = buildingMatches.length ? buildingMatches : allFiltered.filter((room) => !matchIds.has(room.id));
-        const ranked = source.slice().sort((first, second) =>
-            Number(favoriteRoomIds.includes(second.id)) - Number(favoriteRoomIds.includes(first.id)) || first.maxCapacity - second.maxCapacity
-        );
-        return ranked.slice(0, 3);
     };
 
     const handleShare = async (room) => {
@@ -1148,7 +1219,7 @@ const App = () => {
 
     // 앱 내부 컴포넌트
     const bookingSlots = showConfirmModal && selectedRoom && !isCancelMode
-        ? getAvailableSlots(selectedRoom, bookingDate, reservations, now)
+        ? getAvailableSlots(selectedRoom, bookingDate, bookingDuration, reservations, now)
         : [];
     const bookingTimeAvailable = bookingSlots.some((slot) => slot.startTime === bookingTime);
     const activityBlocked = activity.issue === ACTIVITY_READ_ERROR;
@@ -1166,7 +1237,7 @@ const App = () => {
                     aria-modal="true" aria-labelledby="confirmation-title" aria-busy={savingReservation}
                     onKeyDown={handleConfirmationKeys}>
                     <div className="modal-title" id="confirmation-title">{isCancelMode ? '예약을 취소하시겠습니까?' : '예약 하시겠습니까?'}</div>
-                    <div className="modal-sub">{isCancelMode ? '취소된 예약은 예약 취소 내역에서 확인할 수 있습니다.' : `한 번에 ${BOOKING_DURATION_LABEL}씩 예약할 수 있습니다.`}</div>
+                    <div className="modal-sub">{isCancelMode ? '취소된 예약은 예약 취소 내역에서 확인할 수 있습니다.' : '시연용 예약은 한 번에 최대 2시간까지 가능합니다.'}</div>
                     <div className="modal-info">
                         {isCancelMode && selectedReservation ? (
                             <>
@@ -1176,7 +1247,7 @@ const App = () => {
                             </>
                         ) : (
                             <>
-                                이용 가능 시간대: {selectedRoom.timeRange || "정보 없음"}<br/>
+                                운영 시간: {selectedRoom.timeRange || "정보 없음"}<br/>
                                 최대 수용 인원: {selectedRoom.maxCapacity}명<br/>
                                 {selectedRoom.title}
                             </>
@@ -1190,22 +1261,12 @@ const App = () => {
                                     disabled={savingReservation}
                                     min={todayDate}
                                     value={bookingDate}
-                                    onChange={(event) => {
-                                        const nextDate = event.target.value;
-                                        const currentTime = new Date();
-                                        const nextSlots = getAvailableSlots(selectedRoom, nextDate, reservations, currentTime);
-                                        setNow(currentTime);
-                                        setBookingDate(nextDate);
-                                        if (parseLocalDate(nextDate) && nextDate >= formatLocalDate(currentTime)) {
-                                            setSelectedDate(nextDate);
-                                        }
-                                        setBookingTime(nextSlots.length ? nextSlots[0].startTime : '');
-                                        setReservationError('');
-                                    }}
+                                    onChange={(event) => updateBookingPeriod(event.target.value, bookingDuration)}
                                 />
                             </label>
-                            <label>예약 시간 ({BOOKING_DURATION_LABEL})
-                                <select value={bookingTimeAvailable ? bookingTime : ''} disabled={savingReservation}
+                            <BookingDurationField value={bookingDuration} onChange={(duration) => updateBookingPeriod(bookingDate, duration)} disabled={savingReservation} />
+                            <label>예약 시간
+                                <select name="slot" value={bookingTimeAvailable ? bookingTime : ''} disabled={savingReservation}
                                     onChange={(event) => { setBookingTime(event.target.value); setReservationError(''); }}>
                                     {!!bookingSlots.length && !bookingTimeAvailable && <option value="" disabled>예약 시간을 선택해 주세요</option>}
                                     {bookingSlots.length ? bookingSlots.map((slot) => (
@@ -1336,17 +1397,71 @@ const App = () => {
         } else {
             const compareRooms = (first, second) =>
                 (sortByCapacity ? first.maxCapacity - second.maxCapacity : 0) || first.title.localeCompare(second.title, "ko");
-            const filteredRooms = getFilteredRooms(searchTerm);
-            const sortedRooms = filteredRooms.sort(compareRooms);
-            const recommendedRooms = searchTerm ? getRecommendedRooms(sortedRooms, getFilteredRooms("")).sort(compareRooms) : [];
+            const query = normalizeSearchText(searchTerm);
+            const filteredRooms = getFilteredRooms();
+            const matchingRooms = filteredRooms.filter((room) => !searchTerm ||
+                (query && normalizeSearchText(`${room.title} ${room.building}`).includes(query)));
+            const people = Number(searchBooking.people);
+            const validSearchBooking = Boolean(parseLocalDate(searchDate)) && searchDate >= todayDate &&
+                Number.isSafeInteger(people) && people >= 1;
+            const availableSlots = new Map();
+            if (validSearchBooking && !activityBlocked) {
+                for (const room of filteredRooms) {
+                    if (people > room.maxCapacity) continue;
+                    const slot = getAvailableSlots(room, searchDate, searchBooking.duration, reservations, now)
+                        .find(({ startTime }) => !searchBooking.startTime || startTime === searchBooking.startTime);
+                    if (slot) availableSlots.set(room.id, slot);
+                }
+            }
+            const bookableRooms = matchingRooms.filter((room) => availableSlots.has(room.id)).sort(compareRooms);
+            const unavailableRooms = matchingRooms.filter((room) => !availableSlots.has(room.id)).sort(compareRooms);
+            const matchingIds = new Set(matchingRooms.map((room) => room.id));
+            const recommendedRooms = query ? filteredRooms
+                .filter((room) => !matchingIds.has(room.id) && availableSlots.has(room.id))
+                .sort((first, second) => Number(favoriteRoomIds.includes(second.id)) - Number(favoriteRoomIds.includes(first.id)) ||
+                    first.maxCapacity - second.maxCapacity)
+                .slice(0, 3).sort(compareRooms) : [];
             const emptyMessage = searchTerm
                 ? `“${searchTerm}” ${hasActiveFilters ? "검색어와 필터 조건에 맞는" : "검색어에 맞는"} 공간이 없습니다.`
                 : hasActiveFilters ? "선택한 필터 조건에 맞는 공간이 없습니다." : "등록된 공간이 없습니다.";
+            const updateSearchBooking = (key, value) => setSearchBooking((current) => ({ ...current, [key]: value }));
+            const renderSearchRooms = (rooms, type) => rooms.map((room) => (
+                <CommonRoomCard
+                    key={room.id}
+                    room={room}
+                    type={type}
+                    focusKey={`search-room-${room.id}`}
+                    btn2={availableSlots.has(room.id) ? '예약하기' : null}
+                    availableSlot={availableSlots.get(room.id)}
+                    isFavorite={favoriteRoomIds.includes(room.id)}
+                    onToggleFavorite={toggleFavorite}
+                    onBtn1Click={(event) => goDetail(room, event.currentTarget)}
+                    onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
+                />
+            ));
             tabContent = (
                 <>
+                    <fieldset className="search-booking-fields">
+                        <legend>예약 조건</legend>
+                        <label>날짜
+                            <input type="date" name="date" min={todayDate} value={searchDate}
+                                onChange={(event) => updateSearchBooking('date', event.target.value)} />
+                        </label>
+                        <label>시작 시간 (선택)
+                            <input type="time" name="startTime" step={BOOKING_STEP_MINUTES * 60} value={searchBooking.startTime}
+                                aria-describedby="search-time-help"
+                                onChange={(event) => updateSearchBooking('startTime', event.target.value)} />
+                        </label>
+                        <BookingDurationField value={searchBooking.duration} onChange={(duration) => updateSearchBooking('duration', duration)} />
+                        <label>인원
+                            <input type="number" name="people" min="1" step="1" value={searchBooking.people}
+                                onChange={(event) => updateSearchBooking('people', event.target.value)} />
+                        </label>
+                        <p id="search-time-help">시작 시간을 비우면 해당 날짜의 가능한 시간을 찾습니다.</p>
+                    </fieldset>
                     <div className="search-results-toolbar">
                         <span>{isUnfilteredList ? "전체 공간" : searchTerm ? "검색 결과" : "필터 결과"}</span>
-                        {(recommendedRooms.length > 0 || sortedRooms.length > 0) && (
+                        {(recommendedRooms.length > 0 || matchingRooms.length > 0) && (
                             <button
                                 className="sort-badge"
                                 onClick={() => setSortByCapacity((previous) => !previous)}
@@ -1356,44 +1471,29 @@ const App = () => {
                             </button>
                         )}
                     </div>
-                    {recommendedRooms.length > 0 && (
-                        <>
-                            <div className="search-section-title">
-                                <span>대체 공간 추천</span>
-                            </div>
-                            {recommendedRooms.map((room) => (
-                                <CommonRoomCard
-                                    key={room.id}
-                                    room={room}
-                                    type="blue"
-                                    isFavorite={favoriteRoomIds.includes(room.id)}
-                                    onToggleFavorite={toggleFavorite}
-                                    onBtn1Click={(event) => goDetail(room, event.currentTarget)}
-                                    onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
-                                />
-                            ))}
-                        </>
+                    {!validSearchBooking && <p className="search-availability-note">날짜와 인원을 확인해 주세요.</p>}
+                    {validSearchBooking && query && unavailableRooms.length > 0 && !bookableRooms.length && (
+                        <p className="search-availability-note">검색한 공간에는 선택한 조건으로 예약 가능한 시간이 없습니다.</p>
                     )}
-                    {sortedRooms.length > 0 ? (
-                        <>
-                            {!isUnfilteredList && (
-                                <div className="search-section-title search-section-title-margin">
-                                    <span>가능한 공간 리스트</span>
-                                </div>
-                            )}
-                            {sortedRooms.map((room) => (
-                                <CommonRoomCard
-                                    key={room.id}
-                                    room={room}
-                                    type="green"
-                                    isFavorite={favoriteRoomIds.includes(room.id)}
-                                    onToggleFavorite={toggleFavorite}
-                                    onBtn1Click={(event) => goDetail(room, event.currentTarget)}
-                                    onBtn2Click={(event) => clickReserveButton(room, event.currentTarget)}
-                                />
-                            ))}
-                        </>
-                    ) : (
+                    {recommendedRooms.length > 0 && (
+                        <section aria-labelledby="recommended-rooms-title">
+                            <h2 className="search-section-title" id="recommended-rooms-title">대체 공간 추천</h2>
+                            {renderSearchRooms(recommendedRooms, 'blue')}
+                        </section>
+                    )}
+                    {bookableRooms.length > 0 && (
+                        <section aria-labelledby="bookable-rooms-title">
+                            <h2 className="search-section-title" id="bookable-rooms-title">예약 가능한 공간</h2>
+                            {renderSearchRooms(bookableRooms, 'green')}
+                        </section>
+                    )}
+                    {unavailableRooms.length > 0 && (
+                        <section aria-labelledby="unavailable-rooms-title">
+                            <h2 className="search-section-title" id="unavailable-rooms-title">이 조건에서 예약할 수 없는 공간</h2>
+                            {renderSearchRooms(unavailableRooms, 'unavailable')}
+                        </section>
+                    )}
+                    {!matchingRooms.length && (
                         <div className="search-no-results">
                             {emptyMessage}
                             {recommendedRooms.length > 0 && <><br/>대체 공간 추천을 확인해보세요.</>}
